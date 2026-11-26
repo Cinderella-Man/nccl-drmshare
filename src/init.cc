@@ -2964,6 +2964,74 @@ static void ncclCommInitJobFree(void* _job) {
   delete job;
 }
 
+// DRMShare fork: with NCCL_DRMSHARE_SPLIT_BYTES=<bytes>, every communicator gets a companion split off it (same ranks)
+// once the outermost group that created it has ended: the companion may use only P2P and SHM, the communicator itself
+// everything but SHM (so between local GPUs it takes the network: a net plugin such as DRMShare's), and
+// ncclAllReduce sends collectives below that size to the companion. Covers ncclCommInitAll, ncclCommInitRank inside a
+// group (one process, several GPUs) and ncclCommInitRank alone (one GPU per process: every rank splits, collectively).
+// Transports connect at the first collective (runtime connect), after the masks are set here.
+#include <vector>
+ncclResult_t ncclTuningExpandId(int tuningId, int* algo, int* proto, int* symKernelId, int* ceMethodId);  // tuning_int.h
+static thread_local std::vector<ncclComm_t> drmsharePending;
+static thread_local int drmshareInternal = 0;
+static void drmshareNote(ncclComm_t comm) {
+  if (drmshareInternal || comm == NULL || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") == NULL) return;
+  drmsharePending.push_back(comm);
+}
+ncclResult_t ncclDrmshareFinish() {
+  if (drmshareInternal || ncclGroupDepth != 0 || drmsharePending.empty()) return ncclSuccess;
+  std::vector<ncclComm_t> comms;
+  comms.swap(drmsharePending);
+  const char* s = ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES");
+  if (s == NULL) return ncclSuccess;
+  size_t split = strtoull(s, NULL, 0);
+  for (ncclComm_t c : comms) {
+    if (c->initState != ncclSuccess || c->nRanks < 2 || !c->config.blocking) {
+      INFO(NCCL_INIT, "NCCL_DRMSHARE_SPLIT_BYTES: no companion (init state %d, %d ranks, blocking %d)", (int)c->initState,
+           c->nRanks, c->config.blocking);
+      return ncclSuccess;
+    }
+  }
+  std::vector<ncclComm_t> small(comms.size(), nullptr);
+  drmshareInternal = 1;
+  ncclResult_t r = ncclGroupStartInternal();
+  for (size_t i = 0; r == ncclSuccess && i < comms.size(); i++)
+    r = ncclCommSplit(comms[i], 0, comms[i]->rank, &small[i], NULL);
+  ncclResult_t r2 = ncclGroupEndInternal();
+  drmshareInternal = 0;
+  if (r == ncclSuccess) r = r2;
+  if (r != ncclSuccess) {
+    WARN("NCCL_DRMSHARE_SPLIT_BYTES: splitting the companion communicators failed (%d)", (int)r);
+    return r;
+  }
+  const char* tr = ncclGetEnv("NCCL_DRMSHARE_TRANSPORT");
+  bool useDrmshareTransport = tr != NULL && atoi(tr) != 0;
+  for (size_t i = 0; i < comms.size(); i++) {
+    // large lane: the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1) or the network (a net plugin); small lane: SHM
+    comms[i]->drmshareTransportMask = useDrmshareTransport ? ((1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE))
+                                                   : (((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE));
+    small[i]->drmshareTransportMask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);
+    comms[i]->drmshareSmall = small[i];
+    comms[i]->drmshareSplitBytes = split;
+    // The network lane carries NCCL's Simple protocol only: LL and LL128 rely on flags written together with the data,
+    // and a copy engine (the DRMShare plugin's Vulkan copies) does not keep that order; llama.cpp's generation hung
+    // on them (2026-11-26). Small collectives go through the companion, which keeps LL / LL128.
+    // NCCL_DRMSHARE_NET_SIMPLE=0 keeps them on the network lane too. The tuning reads these switches per collective.
+    const char* simple = ncclGetEnv("NCCL_DRMSHARE_NET_SIMPLE");
+    if (simple == NULL || atoi(simple) != 0) {
+      for (int t = 0; t < NCCL_TUNING_COUNT; t++) {
+        int algo = -1, proto = -1;
+        if (ncclTuningExpandId(t, &algo, &proto, NULL, NULL) != ncclSuccess) continue;
+        if (proto == NCCL_PROTO_LL || proto == NCCL_PROTO_LL128)
+          for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) comms[i]->tuningContext.enabled[t][f] = 0;
+      }
+    }
+  }
+  INFO(NCCL_INIT, "NCCL_DRMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); all-reduces below go through shared memory, from there "
+       "through the network", split, comms.size());
+  return ncclSuccess;
+}
+
 static ncclResult_t ncclCommInitRankDev(ncclComm_t* newcomm, int nranks, int nId, ncclUniqueId* commId, int myrank,
                                         int cudaDev, ncclConfig_t* config, const char funcName[]) {
   if (nId <= 0 || nId > nranks) {
@@ -3008,6 +3076,7 @@ static ncclResult_t ncclCommInitRankDev(ncclComm_t* newcomm, int nranks, int nId
   /* start with ncclInProgress and will be changed to ncclSuccess if init succeeds. */
   comm->initState = ncclInProgress;
   *newcomm = comm;
+  drmshareNote(comm);  // DRMShare fork
 
   NEW_NOTHROW_GOTO(job, ncclCommInitRankAsyncJob, res, fail);
   job->nId = nId;
@@ -3081,6 +3150,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t* newcomm, int nranks, ncclUniqueId comm
 exit:
   ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
+  if (ret == ncclSuccess) NCCLCHECK(ncclDrmshareFinish());  // DRMShare fork
   return ret;
 fail:
   goto exit;
@@ -3142,6 +3212,7 @@ ncclResult_t ncclCommInitAll(ncclComm_t* comms, int ndev, const int* devlist) {
   NCCLCHECKGOTO(ncclGroupEndInternal(), ret, fail);
 
   NVTX3_RANGE_ADD_PAYLOAD(CommInitAll, NcclNvtxParamsCommInitAllSchema, NVTX3_PAYLOAD(comms[0]->commHash, ndev));
+  NCCLCHECKGOTO(ncclDrmshareFinish(), ret, fail);  // DRMShare fork
 
 exit:
   (void)cudaSetDevice(oldDev);
@@ -3193,6 +3264,7 @@ exit:
     NVTX3_RANGE_ADD_PAYLOAD(CommInitRankConfig, NcclNvtxParamsCommInitRankSchema,
                             NVTX3_PAYLOAD((*newcomm)->commHash, nranks, myrank, cudaDev));
   }
+  if (ret == ncclSuccess) NCCLCHECK(ncclDrmshareFinish());  // DRMShare fork
   return ret;
 fail:
   if (newcomm && *newcomm && !(*newcomm)->config.blocking) (void)ncclCommSetAsyncError(*newcomm, ret);
@@ -3322,6 +3394,7 @@ static ncclResult_t commCleanup(ncclComm_t comm) {
 NCCL_API(ncclResult_t, ncclCommFinalize, ncclComm_t comm);
 ncclResult_t ncclCommFinalize(ncclComm_t comm) {
   NVTX3_RANGE(NcclNvtxParamsCommFinalize);
+  if (comm && comm->drmshareSmall) NCCLCHECK(ncclCommFinalize(comm->drmshareSmall));  // DRMShare fork
 
   ncclResult_t ret = ncclSuccess;
   struct ncclCommFinalizeAsyncJob* job = NULL;
@@ -3451,6 +3524,11 @@ ncclResult_t ncclCommDestroy(ncclComm_t comm) {
   if (comm == NULL) {
     NCCL_NVTX3_FUNC_RANGE;
     return ncclSuccess;
+  }
+  if (comm->drmshareSmall) {  // DRMShare fork
+    ncclComm_t small = comm->drmshareSmall;
+    comm->drmshareSmall = NULL;
+    NCCLCHECK(ncclCommDestroy(small));
   }
 
   int rank = comm->rank, nranks = comm->nRanks, cudaDev = comm->cudaDev;
@@ -3610,6 +3688,11 @@ ncclResult_t ncclCommAbort(ncclComm_t comm) {
 
   if (comm == NULL) {
     return ncclSuccess;
+  }
+  if (comm->drmshareSmall) {  // DRMShare fork
+    ncclComm_t small = comm->drmshareSmall;
+    comm->drmshareSmall = NULL;
+    (void)ncclCommAbort(small);
   }
 
   INFO(NCCL_DESTROY, "comm %p rank %d nRanks %d cudaDev %d busId %lx commId 0x%" PRIx64 " - Abort START", comm,

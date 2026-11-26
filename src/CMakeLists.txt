@@ -232,6 +232,7 @@ target_link_libraries(nccl
     ${CMAKE_DL_LIBS}
     ${NCCL_CUDART_TARGET}
     ${EXTRA_LIBS}
+    -l:libvulkan.so.1  # DRMShare fork: transport/drmshare.cc
 )
 
 # Add version script for symbol visibility control on linkers that support it.
@@ -351,6 +352,7 @@ target_link_libraries(nccl_static
     ${CMAKE_DL_LIBS}
     ${NCCL_CUDART_TARGET}
     ${EXTRA_LIBS}
+    -l:libvulkan.so.1  # DRMShare fork: transport/drmshare.cc
 )
 
 # Set CUDA specific flags (match nccl shared library for consistency).

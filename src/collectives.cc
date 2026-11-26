@@ -192,6 +192,8 @@ ncclResult_t ncclAlltoAllConfig(const void* sendbuff, void* recvbuff, size_t cou
 static inline ncclResult_t ncclAllReduceConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
                                                    cudaStream_t stream, const ncclCollConfig_t* config) {
+  // DRMShare fork: small all-reduces through the companion communicator (shared memory), large ones through this one
+  if (comm && comm->drmshareSmall && count * ncclTypeSize(datatype) < comm->drmshareSplitBytes) comm = comm->drmshareSmall;
   // clang-format off
   struct ncclInfo info = {ncclFuncAllReduce, "AllReduce",
                           sendbuff, recvbuff, count, datatype, op, 0, comm, stream, /* Args */

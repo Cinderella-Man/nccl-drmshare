@@ -861,6 +861,11 @@ struct ncclComm {
   int isAllNvlink;
   bool isAllDirectP2p; // Subject to NCCL_P2P_LEVEL (for local ranks only).
   bool isAllCudaP2p; // Raw CUDA capability (for local ranks only).
+  // DRMShare fork (NCCL_DRMSHARE_SPLIT_BYTES): the transports this communicator may use (one bit per TRANSPORT_*,
+  // 0 = all), and the companion communicator that takes the all-reduces smaller than drmshareSplitBytes.
+  int drmshareTransportMask;
+  struct ncclComm* drmshareSmall;
+  size_t drmshareSplitBytes;
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
   int gpuCftSupport;

@@ -15,12 +15,13 @@
 #include "multicast.h"
 #include "nvls_ub.h"
 
-#define NTRANSPORTS 4
+#define NTRANSPORTS 5  // DRMShare fork: + TRANSPORT_DRMSHARE
 #define TRANSPORT_UNDEFINED -1
 #define TRANSPORT_P2P 0
 #define TRANSPORT_SHM 1
 #define TRANSPORT_NET 2
 #define TRANSPORT_COLLNET 3
+#define TRANSPORT_DRMSHARE 4  // DRMShare fork: Vulkan copy engine into the peer's memory (transport/drmshare.cc)
 
 #include "proxy.h"
 #include "comm.h"
@@ -30,6 +31,7 @@ extern struct ncclTransport p2pTransport;
 extern struct ncclTransport shmTransport;
 extern struct ncclTransport netTransport;
 extern struct ncclTransport collNetTransport;
+extern struct ncclTransport drmshareTransport;  // DRMShare fork
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations

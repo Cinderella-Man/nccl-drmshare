@@ -65,9 +65,12 @@ static ncclResult_t shmCanConnect(int* ret, struct ncclComm* comm, struct ncclTo
 
   if (ncclParamShmDisable() == 1) return ncclSuccess;
 
-  int useNet = 0;
-  NCCLCHECK(ncclTopoCheckNet(comm->topo, info1->rank, info2->rank, &useNet));
-  if (useNet) return ncclSuccess;
+  // DRMShare fork: a communicator that may not use the network takes SHM even where the topology prefers it
+  if (!(comm->drmshareTransportMask && !(comm->drmshareTransportMask & (1 << TRANSPORT_NET)))) {
+    int useNet = 0;
+    NCCLCHECK(ncclTopoCheckNet(comm->topo, info1->rank, info2->rank, &useNet));
+    if (useNet) return ncclSuccess;
+  }
 
   // Same host?
   TRACE(NCCL_INIT | NCCL_SHM, "peer1 hostHash %lx peer2 hostHash %lx", info1->hostHash, info2->hostHash);
