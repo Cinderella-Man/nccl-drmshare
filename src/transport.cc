@@ -17,6 +17,7 @@ struct ncclTransport* ncclTransports[NTRANSPORTS] = {
   &shmTransport,
   &netTransport,
   &collNetTransport,
+  &drmshareTransport,  // DRMShare fork: TRANSPORT_DRMSHARE
 };
 
 template <int type>
@@ -30,6 +31,7 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
     struct ncclTransport* transport = ncclTransports[t];
     struct ncclTransportComm* transportComm = type == 1 ? &transport->send : &transport->recv;
     int ret = 0;
+    if (comm->drmshareTransportMask && !(comm->drmshareTransportMask & (1 << t))) continue;  // DRMShare fork
     NCCLCHECK(transport->canConnect(&ret, comm, graph, myInfo, peerInfo));
     if (ret) {
       connector->transportComm = transportComm;
