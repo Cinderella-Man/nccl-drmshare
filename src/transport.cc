@@ -27,7 +27,13 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   struct ncclPeerInfo* peerInfo = comm->peerInfo + peer;
   struct ncclConnector* connector = (type == 1) ? comm->channels[channelId].peers[peer]->send + connIndex :
                                                   comm->channels[channelId].peers[peer]->recv + connIndex;
-  for (int t = 0; t < NTRANSPORTS; t++) {
+  // DRMShare fork: a communicator whose transports include DRMShare (the large lane) tries it right after CUDA P2P and
+  // before SHM, so SHM takes only the pairs DRMShare refuses (its pair check: two cards that cannot reach each other).
+  static const int drmshareFirst[NTRANSPORTS] = {TRANSPORT_P2P, TRANSPORT_DRMSHARE, TRANSPORT_SHM, TRANSPORT_NET,
+                                                 TRANSPORT_COLLNET};
+  bool drmshareFirstOrder = comm->drmshareTransportMask & (1 << TRANSPORT_DRMSHARE);
+  for (int i = 0; i < NTRANSPORTS; i++) {
+    int t = drmshareFirstOrder ? drmshareFirst[i] : i;
     struct ncclTransport* transport = ncclTransports[t];
     struct ncclTransportComm* transportComm = type == 1 ? &transport->send : &transport->recv;
     int ret = 0;

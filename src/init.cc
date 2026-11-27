@@ -2974,7 +2974,8 @@ static void ncclCommInitJobFree(void* _job) {
 
 // DRMShare fork: with NCCL_DRMSHARE_SPLIT_BYTES=<bytes>, every communicator gets a companion split off it (same ranks)
 // once the outermost group that created it has ended: the companion may use only P2P and SHM, the communicator itself
-// everything but SHM (so between local GPUs it takes the network: a net plugin such as DRMShare's), and
+// P2P and the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1; SHM only for pairs the transport refuses) or everything
+// but SHM (so between local GPUs it takes the network: a net plugin), and
 // ncclAllReduce sends collectives below that size to the companion. Covers ncclCommInitAll, ncclCommInitRank inside a
 // group (one process, several GPUs) and ncclCommInitRank alone (one GPU per process: every rank splits, collectively).
 // Transports connect at the first collective (runtime connect), after the masks are set here.
@@ -3015,8 +3016,9 @@ ncclResult_t ncclDrmshareFinish() {
   const char* tr = ncclGetEnv("NCCL_DRMSHARE_TRANSPORT");
   bool useDrmshareTransport = tr != NULL && atoi(tr) != 0;
   for (size_t i = 0; i < comms.size(); i++) {
-    // large lane: the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1) or the network (a net plugin); small lane: SHM
-    comms[i]->drmshareTransportMask = useDrmshareTransport ? ((1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE))
+    // large lane: the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1; SHM only for the pairs it refuses, tried after it:
+    // transport.cc) or the network (a net plugin); small lane: SHM
+    comms[i]->drmshareTransportMask = useDrmshareTransport ? ((1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM))
                                                    : (((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE));
     small[i]->drmshareTransportMask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);
     comms[i]->drmshareSmall = small[i];
