@@ -20,6 +20,26 @@ struct ncclTransport* ncclTransports[NTRANSPORTS] = {
   &drmshareTransport,  // DRMShare fork: TRANSPORT_DRMSHARE
 };
 
+// DRMShare fork: NCCL_DRMSHARE_CHANNEL_MIX=<d>:<s> sends d of every d+s channels of the large lane card to card
+// (DRMShare) and the other s through host memory (SHM), so both routes carry data at once. Unset: every channel tries
+// DRMShare first.
+struct drmshareMix {
+  int d = 0, s = 0;
+  drmshareMix() {
+    const char* m = ncclGetEnv("NCCL_DRMSHARE_CHANNEL_MIX");
+    if (m && sscanf(m, "%d:%d", &d, &s) == 2 && d >= 0 && s > 0 && d + s > 0) {
+      INFO(NCCL_INIT, "NCCL_DRMSHARE_CHANNEL_MIX=%d:%d: %d of every %d channels of the large lane card to card, %d through "
+           "host memory", d, s, d, d + s, s);
+    } else {
+      d = s = 0;
+    }
+  }
+};
+static bool drmshareShmChannel(int channelId) {
+  static const drmshareMix mix;
+  return mix.s > 0 && (channelId % (mix.d + mix.s)) >= mix.d;
+}
+
 template <int type>
 static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclConnect* connect,
                                     int channelId, int peer, int connIndex, int* transportType) {
@@ -32,12 +52,14 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   static const int drmshareFirst[NTRANSPORTS] = {TRANSPORT_P2P, TRANSPORT_DRMSHARE, TRANSPORT_SHM, TRANSPORT_NET,
                                                  TRANSPORT_COLLNET};
   bool drmshareFirstOrder = comm->drmshareTransportMask & (1 << TRANSPORT_DRMSHARE);
+  bool shmChannel = drmshareFirstOrder && drmshareShmChannel(channelId);  // NCCL_DRMSHARE_CHANNEL_MIX
   for (int i = 0; i < NTRANSPORTS; i++) {
     int t = drmshareFirstOrder ? drmshareFirst[i] : i;
     struct ncclTransport* transport = ncclTransports[t];
     struct ncclTransportComm* transportComm = type == 1 ? &transport->send : &transport->recv;
     int ret = 0;
     if (comm->drmshareTransportMask && !(comm->drmshareTransportMask & (1 << t))) continue;  // DRMShare fork
+    if (shmChannel && t == TRANSPORT_DRMSHARE) continue;                                     // DRMShare fork
     NCCLCHECK(transport->canConnect(&ret, comm, graph, myInfo, peerInfo));
     if (ret) {
       connector->transportComm = transportComm;
