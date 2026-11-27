@@ -14,6 +14,9 @@
  * No CUDA call in the proxy's progress loop (a CUDA call there can wait on a driver lock that the program's own thread
  * holds during a lazy module load, while NCCL's kernel waits for this proxy).
  * Enabled with NCCL_DRMSHARE_TRANSPORT=1 (and NCCL_DRMSHARE_SPLIT_BYTES for the companion). One process only in this version.
+ * Each pair of cards is checked before its first connection (drmsharePair: writes across, read back on both sides); a
+ * pair that fails is refused, and the large lane then takes it through SHM. Ordering: readback (the default; release
+ * with NCCL_DRMSHARE_ORDER=release, only for machines where every card's link is fast).
  *
  * SPDX-License-Identifier: Apache-2.0 (as NCCL)
  *************************************************************************/
@@ -27,11 +30,16 @@
 
 #include <vulkan/vulkan.h>
 #include <unistd.h>
+#include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 NCCL_PARAM(DrmshareTransport, "DRMSHARE_TRANSPORT", 0);
@@ -343,27 +351,352 @@ struct drmshareRecvBuff {  // receiver side, lives until recvFree
 enum { DRMSHARE_PUSH = 1, DRMSHARE_PULL = 2 };
 
 // How a step is known to have landed before the receiver's tail is raised (NCCL_DRMSHARE_ORDER):
-//   release (default since 2026-11-26): every connection pushes (no memory is read across), each copy followed by a
-//            release of the destination range to the foreign queue family (VK_EXT_queue_family_foreign; else
-//            VK_QUEUE_FAMILY_EXTERNAL), the Vulkan way of handing memory to another device. It passed the back-to-back
-//            stale test (0 wrong in 42 000 all-reduces where `none` gave 79 424) and llama.cpp's perplexity, at 98 % of
-//            the raw speed;
-//   readback: push with a 4-byte read-back, pull into a NOREAD receiver (above): slower (one GPU does both
-//            directions when a card may not be read);
+//   readback (the default since 2026-11-27): push with a 4-byte read-back (a PCIe read does not pass earlier writes),
+//            pull into a NOREAD receiver (above). 0 wrong in every test on five GPU generations, slow links included;
+//            0.5 % slower than release in llama.cpp on a V100 + RTX 3090 (857 against 862 tokens/s on prompts). The
+//            read-back is one 4-byte read per step: small reads never stopped a V100 behind an AMD chipset in
+//            DRMShare's stress campaign (S4 needs bursts of 1 MiB);
+//   release: every connection pushes (no memory is read across), each copy followed by a release of the destination
+//            range to the foreign queue family (VK_EXT_queue_family_foreign; else VK_QUEUE_FAMILY_EXTERNAL), the
+//            Vulkan way of handing memory to another device. The default from 2026-11-26 to 2026-11-27. It lets wrong
+//            values through whenever any PCIe link that carries peer writes in the machine is slow: on that link (a
+//            USB x1 riser at 2.5 GT/s: every run; a splitter cable held at 2.5 GT/s: every probe), and on pairs whose
+//            own links are fast while other cards push through the slow one, even from another process (an RTX 3090 +
+//            V100 at 8 GT/s: 25,376 wrong under such load, 0 alone; an AMD B550 board). No check inside one process can
+//            rule that out, so release is only for machines where every card's link is fast;
 //   none: push and nothing else (the first version: can raise the tail early; for the reproducer only).
 enum { DRMSHARE_ORDER_READBACK = 0, DRMSHARE_ORDER_RELEASE = 1, DRMSHARE_ORDER_NONE = 2 };
-int drmshareOrder() {
+const char* drmshareOrderName(int o) {
+  return o == DRMSHARE_ORDER_RELEASE ? "release" : o == DRMSHARE_ORDER_READBACK ? "readback" : "none";
+}
+int drmshareOrderSetting() {
   static int order = -1;
   if (order < 0) {
     const char* o = getenv("NCCL_DRMSHARE_ORDER");
-    order = (o && strcmp(o, "readback") == 0) ? DRMSHARE_ORDER_READBACK
-            : (o && strcmp(o, "none") == 0)     ? DRMSHARE_ORDER_NONE
-                                                : DRMSHARE_ORDER_RELEASE;
-    INFO(NCCL_INIT, "DRMShare: ordering %s", order == DRMSHARE_ORDER_RELEASE ? "release: every connection pushes, each copy released to the foreign queue family"
-                                       : order == DRMSHARE_ORDER_READBACK ? "readback: push with a read-back, pull into a NCCL_DRMSHARE_NOREAD card"
-                                                                          : "none: every connection pushes, nothing after the copy (unsafe)");
+    order = (o && strcmp(o, "release") == 0) ? DRMSHARE_ORDER_RELEASE
+            : (o && strcmp(o, "none") == 0)  ? DRMSHARE_ORDER_NONE
+                                             : DRMSHARE_ORDER_READBACK;
+    if (o && o[0] && strcmp(o, drmshareOrderName(order)) != 0)
+      WARN("DRMShare: NCCL_DRMSHARE_ORDER=%s is not known (readback, release or none): using readback", o);
+    INFO(NCCL_INIT, "DRMShare: ordering %s%s", drmshareOrderName(order),
+         order == DRMSHARE_ORDER_RELEASE ? " (NCCL_DRMSHARE_ORDER: only safe when every card in the machine has a fast link)"
+         : order == DRMSHARE_ORDER_NONE  ? " (unsafe: nothing after the copy)" : "");
   }
   return order;
+}
+
+// ------------------------------------------------------------ the pair check (canConnect)
+// Before the first connection between two cards: each card writes 4 MiB into the other's memory through DRMShare and
+// reads the last 16 bytes back across, and the other card reads its own memory to see whether every word landed. A pair
+// that fails goes through host memory instead (two cards behind one AMD or Intel chipset: their writes to each other
+// vanish without an error; a card whose memory cannot be imported: the stock nvidia-drm). NCCL_DRMSHARE_CHECK=0 skips
+// the writes. The links are read for the log, and for a warning when release is forced on a slow one.
+uint32_t pickHostType(DrmshareGpu* g, uint32_t bits) {
+  const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  for (uint32_t i = 0; i < g->mp.memoryTypeCount; i++)
+    if ((bits & (1u << i)) && (g->mp.memoryTypes[i].propertyFlags & want) == want) return i;
+  return UINT32_MAX;
+}
+
+// Memory of one card only: video memory (host == false) or host-visible, coherent and mapped at *map (host == true).
+VkResult allocPlain(DrmshareGpu* g, VkDeviceSize size, bool host, DrmshareMem& out, void** map) {
+  out = DrmshareMem{};
+  VkResult r = makeBuffer(g, size, 0, &out.b);
+  if (r != VK_SUCCESS) return r;
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(g->dev, out.b, &req);
+  uint32_t type = host ? pickHostType(g, req.memoryTypeBits) : pickType(g, req.memoryTypeBits);
+  if (type == UINT32_MAX) {
+    freeMem(g, out);
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+  VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  mai.allocationSize = req.size;
+  mai.memoryTypeIndex = type;
+  r = vkAllocateMemory(g->dev, &mai, nullptr, &out.m);
+  if (r == VK_SUCCESS) r = vkBindBufferMemory(g->dev, out.b, out.m, 0);
+  if (r == VK_SUCCESS && host) r = vkMapMemory(g->dev, out.m, 0, VK_WHOLE_SIZE, 0, map);
+  if (r != VK_SUCCESS) {
+    freeMem(g, out);
+    return r;
+  }
+  out.size = size;
+  out.allocSize = req.size;
+  return VK_SUCCESS;
+}
+
+void transferBarrier(VkCommandBuffer cb, VkAccessFlags dstAccess, VkPipelineStageFlags dstStage) {
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  mb.dstAccessMask = dstAccess;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+// Records one command buffer with `rec`, runs it on g's push lane and waits for it (10 s at most). On VK_TIMEOUT the
+// commands may still be running: the pool, the fence and the buffers they use are left alone (leaked).
+template <typename F>
+VkResult runOnce(DrmshareGpu* g, F rec) {
+  DrmshareLane* l = &g->lanes[0];
+  VkCommandPool pool{};
+  VkCommandBuffer cb{};
+  VkFence fence{};
+  VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  cpi.queueFamilyIndex = l->qf;
+  VkResult r = vkCreateCommandPool(g->dev, &cpi, nullptr, &pool);
+  if (r != VK_SUCCESS) return r;
+  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  ai.commandPool = pool;
+  ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ai.commandBufferCount = 1;
+  r = vkAllocateCommandBuffers(g->dev, &ai, &cb);
+  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  if (r == VK_SUCCESS) r = vkCreateFence(g->dev, &fci, nullptr, &fence);
+  if (r == VK_SUCCESS) {
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    rec(cb);
+    vkEndCommandBuffer(cb);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    {
+      std::lock_guard<std::mutex> lk(*l->lock);
+      r = vkQueueSubmit(l->q, 1, &si, fence);
+    }
+    if (r == VK_SUCCESS) r = vkWaitForFences(g->dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+  }
+  if (r == VK_TIMEOUT) return r;
+  if (fence) vkDestroyFence(g->dev, fence, nullptr);
+  vkDestroyCommandPool(g->dev, pool, nullptr);
+  return r;
+}
+
+// Card w writes `pattern` over 4 MiB of card r's memory through DRMShare and reads the last 16 bytes back across; card r
+// then reads its own memory. Returns "" when every word landed and the read-back saw them, else what went wrong.
+std::string probeDirection(DrmshareGpu* w, DrmshareGpu* r, uint32_t pattern) {
+  const VkDeviceSize P = 4 << 20;
+  DrmshareMem rmem, imp, src, wHost, rHost;
+  void *wMap = nullptr, *rMap = nullptr;
+  std::string why;
+  char buf[160];
+  bool stuck = false;  // a command buffer did not finish: leave its memory alone
+  VkResult vr = allocExportable(r, P, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, rmem);
+  if (vr != VK_SUCCESS) {
+    snprintf(buf, sizeof buf, "allocating 4 MiB to share failed (VkResult %d)", (int)vr);
+    why = buf;
+  }
+  if (why.empty() && (vr = runOnce(r, [&](VkCommandBuffer cb) { vkCmdFillBuffer(cb, rmem.b, 0, P, 0); })) != VK_SUCCESS) {
+    snprintf(buf, sizeof buf, "clearing it failed (VkResult %d)", (int)vr);
+    why = buf;
+    stuck = vr == VK_TIMEOUT;
+  }
+  int fd = -1;
+  if (why.empty() && (vr = exportFd(r, rmem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &fd)) != VK_SUCCESS) {
+    snprintf(buf, sizeof buf, "exporting it as a dma-buf failed (VkResult %d)", (int)vr);
+    why = buf;
+  }
+  if (why.empty() && (vr = importDmaBuf(w, fd, P, imp)) != VK_SUCCESS) {  // importDmaBuf owns fd
+    snprintf(buf, sizeof buf, "importing it failed (VkResult %d%s)", (int)vr,
+             vr == VK_ERROR_INVALID_EXTERNAL_HANDLE ? ": no common memory type, is DRMShare's nvidia-drm with "
+                                                      "peer_vidmem_dmabuf=1 loaded?" : "");
+    why = buf;
+  }
+  if (why.empty() && ((vr = allocPlain(w, P, false, src, nullptr)) != VK_SUCCESS ||
+                      (vr = allocPlain(w, 256, true, wHost, &wMap)) != VK_SUCCESS ||
+                      (vr = allocPlain(r, P, true, rHost, &rMap)) != VK_SUCCESS)) {
+    snprintf(buf, sizeof buf, "allocating the check's buffers failed (VkResult %d)", (int)vr);
+    why = buf;
+  }
+  if (why.empty()) {
+    memset(wMap, 0, 256);
+    vr = runOnce(w, [&](VkCommandBuffer cb) {
+      vkCmdFillBuffer(cb, src.b, 0, P, pattern);
+      transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+      VkBufferCopy across{0, 0, P};
+      vkCmdCopyBuffer(cb, src.b, imp.b, 1, &across);
+      transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+      VkBufferCopy back{P - 16, 0, 16};
+      vkCmdCopyBuffer(cb, imp.b, wHost.b, 1, &back);
+      transferBarrier(cb, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    });
+    if (vr != VK_SUCCESS) {
+      snprintf(buf, sizeof buf, "the copy across did not finish (VkResult %d)", (int)vr);
+      why = buf;
+      stuck = vr == VK_TIMEOUT;
+    }
+  }
+  if (why.empty()) {
+    vr = runOnce(r, [&](VkCommandBuffer cb) {
+      VkBufferCopy all{0, 0, P};
+      vkCmdCopyBuffer(cb, rmem.b, rHost.b, 1, &all);
+      transferBarrier(cb, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    });
+    if (vr != VK_SUCCESS) {
+      snprintf(buf, sizeof buf, "reading the result back failed (VkResult %d)", (int)vr);
+      why = buf;
+      stuck = vr == VK_TIMEOUT;
+    }
+  }
+  if (why.empty()) {
+    const uint32_t* got = (const uint32_t*)rMap;
+    size_t words = P / 4, missing = 0;
+    for (size_t i = 0; i < words; i++) missing += got[i] != pattern;
+    const uint32_t* back = (const uint32_t*)wMap;
+    int badBack = 0;
+    for (int i = 0; i < 4; i++) badBack += back[i] != pattern;
+    if (missing) {
+      snprintf(buf, sizeof buf, "%zu of %zu words written across did not land", missing, words);
+      why = buf;
+    } else if (badBack) {
+      snprintf(buf, sizeof buf, "every word landed, but reading them back across gave other values (0x%08x)", back[0]);
+      why = buf;
+    }
+  }
+  if (!stuck) {
+    freeMem(w, imp);
+    freeMem(w, src);
+    freeMem(w, wHost);
+    freeMem(r, rHost);
+    freeMem(r, rmem);
+  }
+  return why;
+}
+
+// The slowest PCIe link between a card and its root port: every device on its sysfs path (the card, any switch or
+// chipset ports, the root port), each one's current speed and width. Unknown values count as slow.
+struct DrmshareLink {
+  bool known = false;
+  double gts = 0, maxGts = 0;  // current speed of the slowest link, and the most that link could run at
+  int width = 0;
+  char at[16] = "";            // the device that reported it
+};
+DrmshareLink drmshareLink(int cudaDev) {
+  DrmshareLink l;
+  char bus[32] = "";
+  if (cudaDeviceGetPCIBusId(bus, sizeof bus, cudaDev) != cudaSuccess) return l;
+  for (char* c = bus; *c; c++) *c = (char)tolower((unsigned char)*c);
+  char real[PATH_MAX];
+  if (realpath((std::string("/sys/bus/pci/devices/") + bus).c_str(), real) == nullptr) return l;
+  std::string path(real);
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t next = path.find('/', pos + 1);
+    if (next == std::string::npos) next = path.size();
+    std::string comp = path.substr(pos + 1, next - pos - 1);
+    pos = next;
+    if (comp.size() != 12 || comp[4] != ':' || comp[7] != ':' || comp[10] != '.') continue;  // 0000:2b:00.0
+    auto readFile = [&](const char* name, char* out, size_t n) {
+      out[0] = 0;
+      FILE* f = fopen(("/sys/bus/pci/devices/" + comp + "/" + name).c_str(), "r");
+      if (f == nullptr) return false;
+      bool ok = fgets(out, (int)n, f) != nullptr;
+      fclose(f);
+      return ok;
+    };
+    char sp[64], wd[64], mx[64];
+    if (!readFile("current_link_speed", sp, sizeof sp)) continue;  // no link of its own
+    readFile("current_link_width", wd, sizeof wd);
+    readFile("max_link_speed", mx, sizeof mx);
+    double gts = atof(sp), maxGts = atof(mx);
+    int width = atoi(wd);
+    if (!l.known || gts < l.gts || (gts == l.gts && width < l.width)) {
+      l.gts = gts;
+      l.maxGts = maxGts;
+      snprintf(l.at, sizeof l.at, "%s", comp.c_str());
+    }
+    if (!l.known || width < l.width) l.width = width;
+    l.known = true;
+  }
+  return l;
+}
+bool drmshareLinkFast(const DrmshareLink& l) { return l.known && l.gts >= 8.0 && l.width >= 4; }
+
+struct DrmsharePair {
+  bool done = false, ok = false;
+  int order = DRMSHARE_ORDER_READBACK;
+};
+std::mutex g_pairMu;
+std::map<std::pair<int, int>, DrmsharePair> g_pairs;
+
+// The check and the ordering for CUDA devices a and b (either order: both ends of a connection get the same answer).
+DrmsharePair drmsharePair(int devA, int devB) {
+  int a = devA < devB ? devA : devB, b = devA < devB ? devB : devA;
+  std::lock_guard<std::mutex> lk(g_pairMu);
+  DrmsharePair& p = g_pairs[std::make_pair(a, b)];
+  if (p.done) return p;
+  p.done = true;
+  char busA[32] = "?", busB[32] = "?";
+  cudaDeviceGetPCIBusId(busA, sizeof busA, a);
+  cudaDeviceGetPCIBusId(busB, sizeof busB, b);
+  DrmshareGpu* ga = drmshareGpu(a);
+  DrmshareGpu* gb = drmshareGpu(b);
+  if (ga == nullptr || gb == nullptr) {
+    WARN("DRMShare: CUDA devices %d (%s) and %d (%s): no Vulkan device for one of them; this pair goes through host "
+         "memory", a, busA, b, busB);
+    return p;
+  }
+  const char* ck = getenv("NCCL_DRMSHARE_CHECK");
+  bool check = !(ck && strcmp(ck, "0") == 0);
+  // For testing the fallback on a machine where every pair works: NCCL_DRMSHARE_TEST_REFUSE=<a>,<b> (CUDA devices)
+  // refuses that pair as if its check had failed.
+  const char* tr = getenv("NCCL_DRMSHARE_TEST_REFUSE");
+  int ra = -1, rb = -1;
+  if (tr && sscanf(tr, "%d,%d", &ra, &rb) == 2 && ((ra == a && rb == b) || (ra == b && rb == a))) {
+    WARN("DRMShare: CUDA devices %d (%s) and %d (%s): refused by NCCL_DRMSHARE_TEST_REFUSE; this pair goes through "
+         "host memory instead", a, busA, b, busB);
+    return p;
+  }
+  uint32_t pattern = 0x5d3a0000u ^ ((uint32_t)a << 12) ^ ((uint32_t)b << 4) ^ (uint32_t)getpid();
+  if (pattern == 0) pattern = 0x5d3a5d3a;
+  if (check) {
+    std::string why = probeDirection(ga, gb, pattern);
+    int from = a, to = b;
+    if (why.empty()) {
+      why = probeDirection(gb, ga, ~pattern);
+      from = b;
+      to = a;
+    }
+    if (!why.empty()) {
+      bool lost = why.find("did not land") != std::string::npos || why.find("reading them back") != std::string::npos;
+      WARN("DRMShare: CUDA device %d (%s) -> %d (%s): %s. This pair goes through host memory instead%s", from,
+           from == a ? busA : busB, to, to == a ? busA : busB, why.c_str(),
+           lost ? " (two cards behind one chipset cannot reach each other)" : "");
+      return p;
+    }
+  }
+  p.ok = true;
+  p.order = drmshareOrderSetting();
+  DrmshareLink la = drmshareLink(a), lb = drmshareLink(b);
+  if (p.order == DRMSHARE_ORDER_RELEASE) {
+    // release forced: warn about what is known to break it on this pair. A card that saves power runs its link slow
+    // when idle and speeds it up under load: more traffic before believing a slow reading.
+    for (int i = 0; check && i < 3 && (!drmshareLinkFast(la) || !drmshareLinkFast(lb)) &&
+                    ((la.known && la.gts < 8.0 && la.maxGts >= 8.0) || (lb.known && lb.gts < 8.0 && lb.maxGts >= 8.0));
+         i++) {
+      probeDirection(ga, gb, pattern);
+      probeDirection(gb, ga, ~pattern);
+      la = drmshareLink(a);
+      lb = drmshareLink(b);
+    }
+    cudaDeviceProp pa, pb;
+    memset(&pa, 0, sizeof pa);
+    memset(&pb, 0, sizeof pb);
+    cudaGetDeviceProperties(&pa, a);
+    cudaGetDeviceProperties(&pb, b);
+    if (!drmshareLinkFast(la) || !drmshareLinkFast(lb)) {
+      const DrmshareLink& s = !drmshareLinkFast(la) ? la : lb;
+      WARN("DRMShare: NCCL_DRMSHARE_ORDER=release with a slow link at %s (%.1f GT/s x%d), CUDA devices %d and %d: "
+           "release lets wrong values through on slow links; use readback (the default)", s.at, s.gts, s.width, a, b);
+    } else if (pa.major < 6 || pb.major < 6) {
+      WARN("DRMShare: NCCL_DRMSHARE_ORDER=release with %s (older than Pascal): it let wrong values through on a "
+           "GTX 750 Ti; use readback (the default)", pa.major < 6 ? pa.name : pb.name);
+    }
+  }
+  INFO(NCCL_INIT, "DRMShare: CUDA devices %d (%s) and %d (%s): %s; slowest links %.1f GT/s x%d (%s), %.1f GT/s x%d (%s); "
+       "ordering %s", a, busA, b, busB, check ? "writes and read-backs across checked both ways" : "not checked",
+       la.gts, la.width, la.at, lb.gts, lb.width, lb.at, drmshareOrderName(p.order));
+  return p;
 }
 
 struct drmshareCopier {  // the proxy side that copies (the sender's when pushing, the receiver's when pulling)
@@ -375,6 +708,7 @@ struct drmshareCopier {  // the proxy side that copies (the sender's when pushin
   struct ncclRecvMem* posted = nullptr;  // the sender's kernel posts its tail / sizes here (pinned)
   struct drmshareShared* shared = nullptr;   // pinned: head (receiver's kernel) and tail (raised after each copy)
   int mode = 0;
+  int order = DRMSHARE_ORDER_READBACK;  // push: the pair's ordering (drmsharePair, sent by the receiver)
   VkCommandPool pool{};
   VkCommandBuffer cbs[NCCL_STEPS]{};
   VkFence fences[NCCL_STEPS]{};
@@ -401,7 +735,8 @@ struct drmshareRecvProxy : drmshareProxyBase {  // the receiver's proxy (pull mo
 struct drmshareConnectInfo {  // CONNECT_SIZE bytes at most
   uint64_t magic;
   int mode;                   // recv -> send: DRMSHARE_PUSH or DRMSHARE_PULL
-  int fd;                     // recv -> send (push): the receive buffer; send -> recv: the send buffer (pull)
+  int order;                  // recv -> send: the pair's ordering (DRMSHARE_ORDER_*)
+  int fd;                    // recv -> send (push): the receive buffer; send -> recv: the send buffer (pull)
   uint64_t size;
   struct drmshareShared* shared;  // send -> recv
   struct ncclRecvMem* posted; // send -> recv (pull): where the sender's kernel posts steps
@@ -484,7 +819,7 @@ ncclResult_t copierSubmit(drmshareCopier* c, int slot, int stepSize, int size) {
   if (size > 0) {
     VkDeviceSize off = (VkDeviceSize)slot * stepSize;
     VkBufferCopy cp{c->srcOff + off, c->dstOff + off, (VkDeviceSize)size};
-    bool release = c->mode == DRMSHARE_PUSH && drmshareOrder() == DRMSHARE_ORDER_RELEASE;
+    bool release = c->mode == DRMSHARE_PUSH && c->order == DRMSHARE_ORDER_RELEASE;
     VkBufferMemoryBarrier own{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     own.buffer = c->dst.b;
     own.offset = c->dstOff + off;
@@ -507,7 +842,7 @@ ncclResult_t copierSubmit(drmshareCopier* c, int slot, int stepSize, int size) {
       vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &own,
                            0, nullptr);
     }
-    if (c->mode == DRMSHARE_PUSH && drmshareOrder() == DRMSHARE_ORDER_READBACK) {
+    if (c->mode == DRMSHARE_PUSH && c->order == DRMSHARE_ORDER_READBACK) {
       VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
       mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -598,7 +933,7 @@ static ncclResult_t drmshareCanConnect(int* ret, struct ncclComm* comm, struct n
   if (ncclParamDrmshareTransport() == 0) return ncclSuccess;
   if (info1->hostHash != info2->hostHash || info1->pidHash != info2->pidHash) return ncclSuccess;  // one process
   if (info1->cudaDev == info2->cudaDev) return ncclSuccess;
-  *ret = 1;
+  *ret = drmsharePair(info1->cudaDev, info2->cudaDev).ok ? 1 : 0;  // the pair check (once per pair)
   return ncclSuccess;
 }
 
@@ -632,7 +967,8 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
   recv->transportResources = res;
   drmshareRecvBuff* b = new drmshareRecvBuff;
   res->buff = b;
-  res->mode = (drmshareOrder() == DRMSHARE_ORDER_READBACK && drmshareNoRead(myInfo->cudaDev)) ? DRMSHARE_PULL : DRMSHARE_PUSH;
+  int order = drmsharePair(myInfo->cudaDev, peerInfo->cudaDev).order;
+  res->mode = (order == DRMSHARE_ORDER_READBACK && drmshareNoRead(myInfo->cudaDev)) ? DRMSHARE_PULL : DRMSHARE_PUSH;
   b->gpu = drmshareGpu(myInfo->cudaDev);
   if (b->gpu == nullptr) return ncclSystemError;
   size_t size = comm->buffSizes[NCCL_PROTO_SIMPLE];
@@ -648,6 +984,7 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
   memset(info, 0, sizeof *info);
   info->magic = DRMSHARE_MAGIC;
   info->mode = res->mode;
+  info->order = order;
   info->fd = -1;
   info->size = size;
   if (res->mode == DRMSHARE_PUSH &&
@@ -761,6 +1098,7 @@ static ncclResult_t drmshareSendProxyConnect(struct ncclProxyConnection* connect
   p->copier = c;
   c->gpu = p->gpu;
   c->mode = DRMSHARE_PUSH;
+  c->order = info->order;
   c->src = p->local;
   c->posted = p->ceRecvMem;
   c->shared = p->shared;
