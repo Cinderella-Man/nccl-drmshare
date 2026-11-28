@@ -32,6 +32,7 @@ extern struct ncclTransport shmTransport;
 extern struct ncclTransport netTransport;
 extern struct ncclTransport collNetTransport;
 extern struct ncclTransport drmshareTransport;  // DRMShare fork
+ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm);  // DRMShare fork: the pair check across processes (init)
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations

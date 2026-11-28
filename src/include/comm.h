@@ -866,6 +866,9 @@ struct ncclComm {
   int drmshareTransportMask;
   struct ncclComm* drmshareSmall;
   size_t drmshareSplitBytes;
+  // DRMShare fork: nRanks x nRanks, 1 where the pair check passed between GPUs of different processes on one host
+  // (ncclDrmshareInitPairs, collective, at init); NULL when no such pair exists or the transport is off.
+  int8_t* drmsharePairs;
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
   int gpuCftSupport;

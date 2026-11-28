@@ -334,6 +334,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   free(comm->connectRecv);
 
   free(comm->peerInfo);
+  free(comm->drmsharePairs);  // DRMShare fork
   if (comm->topo) ncclTopoFree(comm->topo);
   if (comm->nodeRanks) {
     for (int n = 0; n < comm->nNodes; n++) free(comm->nodeRanks[n].localRankToRank);
@@ -1844,6 +1845,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     NCCLCHECKGOTO(ncclProxyCreate(comm), ret, fail);
   }
   NCCLCHECKGOTO(ncclCalloc(&comm->gproxyConn, comm->nRanks), ret, fail);
+  // DRMShare fork: the pair check for GPUs driven by other processes (collective; proxy calls work from here on)
+  NCCLCHECKGOTO(ncclDrmshareInitPairs(comm), ret, fail);
 
   if (ncclParamRasDiagnostics() && comm->rank == 0) ncclRunRasDiagnostics(comm);
   if (ncclParamDiagnostics()) ncclRunDiagnostics(comm);
@@ -3297,6 +3300,7 @@ ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks, int myran
 exit:
   ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
+  if (ret == ncclSuccess) NCCLCHECK(ncclDrmshareFinish());  // DRMShare fork (it noted the communicator, never finished it)
   if (newcomm && *newcomm) {
     if (!(*newcomm)->config.blocking) {
       (void)ncclCommGetAsyncError(*newcomm, &ret);
@@ -3897,6 +3901,10 @@ ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeR
 exit:
   (void)ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
+  if (res == ncclSuccess && newcomm && *newcomm) {  // DRMShare fork: shrunk communicators get the lanes too
+    drmshareNote(*newcomm);
+    NCCLCHECK(ncclDrmshareFinish());
+  }
 
   if (newcomm && *newcomm) {
     NVTX3_RANGE_ADD_PAYLOAD(CommShrink, NcclNvtxParamsCommShrinkSchema,
@@ -4078,6 +4086,10 @@ exit:
   }
   (void)ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
+  if (res == ncclSuccess && *newcomm) {  // DRMShare fork: grown communicators get the lanes too
+    drmshareNote(*newcomm);
+    NCCLCHECK(ncclDrmshareFinish());
+  }
   return res;
 
 fail:
@@ -4114,6 +4126,10 @@ ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t* newc
 exit:
   (void)ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
+  if (res == ncclSuccess && newcomm && *newcomm) {  // DRMShare fork: split communicators get the lanes too
+    drmshareNote(*newcomm);
+    NCCLCHECK(ncclDrmshareFinish());
+  }
 
   if (newcomm && *newcomm) {
     NVTX3_RANGE_ADD_PAYLOAD(CommSplit, NcclNvtxParamsCommSplitSchema,
