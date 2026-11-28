@@ -33,6 +33,7 @@ extern struct ncclTransport netTransport;
 extern struct ncclTransport collNetTransport;
 extern struct ncclTransport drmshareTransport;  // DRMShare fork
 ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm);  // DRMShare fork: the pair check across processes (init)
+int64_t ncclParamDrmshareTransport();                       // DRMShare fork: NCCL_DRMSHARE_TRANSPORT
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations
@@ -77,6 +78,8 @@ struct ncclPeerInfo {
   uint32_t gitVersionHash;
   bool cuMemHostSupport;
   uint32_t cftUnicastCliqueId;
+  int drmshare;  // DRMShare fork: this rank runs the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1)
+  int64_t drmshareBuffSize;  // DRMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
   uint32_t cftMulticastCliqueId;
 };
 
