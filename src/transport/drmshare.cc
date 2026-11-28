@@ -111,6 +111,10 @@ DrmshareGpu* drmshareGpu(int dev) {
   DrmshareGpu* g = nullptr;
   VkInstance inst = drmshareInstance();
   cudaDeviceProp prop;
+  // why there is no device, for the warning: what a user can do about it
+  const char* why = inst ? "Vulkan does not list this GPU (in a container: NVIDIA_DRIVER_CAPABILITIES needs graphics)"
+                         : "no Vulkan instance: is NVIDIA's Vulkan driver installed (in a container: NVIDIA_DRIVER_CAPABILITIES "
+                           "needs graphics)?";
   if (inst && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(inst, &n, nullptr);
@@ -173,14 +177,32 @@ DrmshareGpu* drmshareGpu(int dev) {
       vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
       std::vector<VkExtensionProperties> eps(ne);
       vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, eps.data());
-      for (auto& e : eps)
+      bool hasFd = false, hasDmaBuf = false;
+      for (auto& e : eps) {
         if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) g->foreign = true;
+        if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) hasFd = true;
+        if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) hasDmaBuf = true;
+      }
+      if (!hasDmaBuf || !hasFd) {
+        // NVIDIA's Vulkan offers dma-bufs only to a process that can open the GPU's DRM render node
+        why = !hasDmaBuf ? "its Vulkan device offers no VK_EXT_external_memory_dma_buf: this process cannot open the GPU's "
+                           "render node (/dev/dri/renderD*): add the user to the render group, or in a container give it "
+                           "the render node (NVIDIA_DRIVER_CAPABILITIES with graphics)"
+                         : "its Vulkan device offers no VK_KHR_external_memory_fd";
+        delete g;
+        g = nullptr;
+        break;
+      }
       VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
       dci.queueCreateInfoCount = nqci;
       dci.pQueueCreateInfos = qci;
       dci.enabledExtensionCount = g->foreign ? 3 : 2;
       dci.ppEnabledExtensionNames = ext;
-      if (tf == UINT32_MAX || vkCreateDevice(pd, &dci, nullptr, &g->dev) != VK_SUCCESS) {
+      VkResult cr = tf == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkCreateDevice(pd, &dci, nullptr, &g->dev);
+      if (cr != VK_SUCCESS) {
+        static char buf[96];
+        snprintf(buf, sizeof buf, "creating its Vulkan device failed (VkResult %d)", (int)cr);
+        why = buf;
         delete g;
         g = nullptr;
         break;
@@ -194,7 +216,7 @@ DrmshareGpu* drmshareGpu(int dev) {
       break;
     }
   }
-  if (g == nullptr) WARN("DRMShare: no Vulkan device for CUDA device %d", dev);
+  if (g == nullptr) WARN("DRMShare: no Vulkan device for CUDA device %d: %s. Its pairs go through host memory", dev, why);
   g_gpus[dev] = g;
   return g;
 }
