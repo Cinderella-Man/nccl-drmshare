@@ -70,6 +70,7 @@ struct DrmshareGpu {
   // pulls the other's); on one queue the two run in turn and each direction gets half (1.43 GB/s against 2.68 GB/s on
   // the V100 + RTX 3090), so the pull lane is a second queue: the transfer family's second one, else a compute queue.
   DrmshareLane lanes[2];
+  int pushes = 0;        // push copiers made on this GPU so far (NCCL_DRMSHARE_SPREAD alternates their queue)
   bool foreign = false;  // VK_EXT_queue_family_foreign enabled (the release ordering)
   std::mutex locks[2];
   VkPhysicalDeviceMemoryProperties mp{};
@@ -875,6 +876,12 @@ struct drmshareCopier {  // the proxy side that copies (the sender's when pushin
   VkFence fences[NCCL_STEPS]{};
   int units[NCCL_STEPS]{};          // steps (in sliceSteps) carried by the submission whose first step is in this slot
   uint64_t step = 0;
+  // NCCL_DRMSHARE_PROFILE=1: what each step costs, printed when the connection closes (copierFree)
+  bool profile = false;
+  int peerRank = -1;
+  uint64_t subNs[NCCL_STEPS]{};     // when the submission in this slot went to the queue
+  uint64_t nSub = 0, nSteps = 0, bytes = 0, recordNs = 0, latNs = 0, latMaxNs = 0, firstNs = 0, lastNs = 0;
+  uint64_t polls = 0;               // fence checks that found it not done yet
 };
 
 struct drmshareProxyBase {  // what the progress loop finds in connection->transportResources (both proxies)
@@ -934,8 +941,25 @@ bool drmshareNoRead(int cudaDev) {
   return strcasestr(bus, nr) != nullptr;
 }
 
+// NCCL_DRMSHARE_SPREAD=1: push copiers take the GPU's two copy lanes in turn (each NCCL channel's copies on its own
+// queue, so on their own copy engine where the driver maps queues to engines), instead of all on the push lane.
+int drmshareSpreadSetting() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = getenv("NCCL_DRMSHARE_SPREAD");
+    v = e ? (atoi(e) != 0) : 0;
+  }
+  return v;
+}
+
 ncclResult_t copierInit(drmshareCopier* c) {
   c->lane = &c->gpu->lanes[c->mode == DRMSHARE_PULL ? 1 : 0];
+  if (c->mode == DRMSHARE_PUSH && drmshareSpreadSetting()) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    c->lane = &c->gpu->lanes[(c->gpu->pushes++) & 1];
+  }
+  const char* pf = getenv("NCCL_DRMSHARE_PROFILE");
+  c->profile = pf && atoi(pf) != 0;
   VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   cpi.queueFamilyIndex = c->lane->qf;
   cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -967,6 +991,14 @@ ncclResult_t copierInit(drmshareCopier* c) {
 // src and dst borrowed (freed by their owners) except the one imported through DRMShare: `importedDst` says which
 void copierFree(drmshareCopier* c, bool importedDst) {
   if (c == nullptr) return;
+  if (c->profile && c->nSub) {
+    double span = (c->lastNs - c->firstNs) / 1e3;
+    INFO(NCCL_INIT | NCCL_PROXY, "DRMShare profile: %s to rank %d: %lu submissions, %lu steps, %.1f MiB; record+submit %.2f "
+         "us each; submit->fence seen %.1f us average, %.1f max; %lu polls not done; %.1f GB/s over %.0f us from the first "
+         "submission to the last completion", c->mode == DRMSHARE_PUSH ? "push" : "pull", c->peerRank,
+         (unsigned long)c->nSub, (unsigned long)c->nSteps, c->bytes / 1048576.0, c->recordNs / 1e3 / c->nSub,
+         c->latNs / 1e3 / c->nSub, c->latMaxNs / 1e3, (unsigned long)c->polls, span > 0 ? c->bytes / span / 1e3 : 0.0, span);
+  }
   if (c->gpu) {
     if (c->lane) {
       std::lock_guard<std::mutex> lk(*c->lane->lock);
@@ -1129,7 +1161,17 @@ ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyA
         if (sub->transmitted < sub->done + NCCL_STEPS && sub->transmitted < sub->nsteps) {
           int buffSlot = (sub->base + sub->transmitted) % NCCL_STEPS;
           if (*postedTail > sub->base + sub->transmitted) {  // the sender's kernel has posted this step
+            uint64_t t0 = c->profile ? clockNano() : 0;
             NCCLCHECK(copierSubmit(c, buffSlot, stepSize, connFifo[buffSlot].size));
+            if (c->profile) {
+              uint64_t t1 = clockNano();
+              c->recordNs += t1 - t0;
+              c->subNs[buffSlot] = t1;
+              c->nSub++;
+              c->nSteps++;
+              c->bytes += connFifo[buffSlot].size;
+              if (!c->firstNs) c->firstNs = t0;
+            }
             c->units[buffSlot] = 1;
             sub->transmitted += args->sliceSteps;
             args->idle = 0;
@@ -1147,7 +1189,17 @@ ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyA
           n++;
         }
         if (n > 0) {
+          uint64_t t0 = c->profile ? clockNano() : 0;
           NCCLCHECK(copierSubmitBatch(c, slots, sizes, n, stepSize));
+          if (c->profile) {
+            uint64_t t1 = clockNano();
+            c->recordNs += t1 - t0;
+            c->subNs[slots[0]] = t1;
+            c->nSub++;
+            c->nSteps += n;
+            for (int i = 0; i < n; i++) c->bytes += sizes[i];
+            if (!c->firstNs) c->firstNs = t0;
+          }
           c->units[slots[0]] = n;
           sub->transmitted += (uint64_t)n * args->sliceSteps;
           args->idle = 0;
@@ -1156,6 +1208,16 @@ ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyA
       if (sub->done < sub->transmitted) {
         int buffSlot = (sub->base + sub->done) % NCCL_STEPS;
         VkResult r = vkGetFenceStatus(c->gpu->dev, c->fences[buffSlot]);
+        if (c->profile) {
+          if (r == VK_SUCCESS) {
+            uint64_t now = clockNano(), lat = now - c->subNs[buffSlot];
+            c->latNs += lat;
+            if (lat > c->latMaxNs) c->latMaxNs = lat;
+            c->lastNs = now;
+          } else {
+            c->polls++;
+          }
+        }
         if (r == VK_SUCCESS) {
           sub->done += (uint64_t)(c->units[buffSlot] > 0 ? c->units[buffSlot] : 1) * args->sliceSteps;
           __sync_synchronize();
@@ -1526,6 +1588,7 @@ static ncclResult_t drmshareSendProxyConnect(struct ncclProxyConnection* connect
   c->gpu = p->gpu;
   c->mode = DRMSHARE_PUSH;
   c->order = info->order;
+  c->peerRank = info->rank;  // the receiver (for the profile line)
   c->src = p->local;
   c->posted = p->ceRecvMem;
   c->shared = p->shared;
@@ -1575,6 +1638,7 @@ static ncclResult_t drmshareRecvProxyConnect(struct ncclProxyConnection* connect
   p->copier = c;
   c->gpu = req->buff->gpu;
   c->mode = DRMSHARE_PULL;
+  c->peerRank = req->info.rank;  // the sender (for the profile line)
   c->dst = req->buff->mem;  // borrowed: freed by drmshareRecvFree
   c->posted = req->info.posted;
   c->shared = req->info.shared;
