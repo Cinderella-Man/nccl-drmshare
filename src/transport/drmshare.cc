@@ -873,6 +873,7 @@ struct drmshareCopier {  // the proxy side that copies (the sender's when pushin
   VkCommandPool pool{};
   VkCommandBuffer cbs[NCCL_STEPS]{};
   VkFence fences[NCCL_STEPS]{};
+  int units[NCCL_STEPS]{};          // steps (in sliceSteps) carried by the submission whose first step is in this slot
   uint64_t step = 0;
 };
 
@@ -1041,6 +1042,64 @@ ncclResult_t copierSubmit(drmshareCopier* c, int slot, int stepSize, int size) {
   return ncclSuccess;
 }
 
+// Up to NCCL_DRMSHARE_BATCH steps in one submission (push with readback only): one copy per step in one command
+// buffer, then a single 4-byte read-back of the last one. A PCIe read does not pass any earlier write on its path,
+// relaxed ordering or not, so one read-back covers every copy before it, and the slow part of a step on links where
+// reads across are slow (a read round trip through the CPU's root complex) is paid once per batch. The tail for all of
+// them is raised when the batch's fence signals. 1 (the default) = one submission per step, as before.
+int drmshareBatchSetting() {
+  static int b = -1;
+  if (b < 0) {
+    const char* e = getenv("NCCL_DRMSHARE_BATCH");
+    b = e ? atoi(e) : 1;
+    if (b < 1) b = 1;
+    if (b > NCCL_STEPS) b = NCCL_STEPS;
+    if (b > 1) INFO(NCCL_INIT, "DRMShare: NCCL_DRMSHARE_BATCH=%d: up to %d steps per copy-engine submission, one read-back each", b, b);
+  }
+  return b;
+}
+
+ncclResult_t copierSubmitBatch(drmshareCopier* c, const int* slots, const int* sizes, int n, int stepSize) {
+  VkCommandBuffer cb = c->cbs[slots[0]];
+  vkResetCommandBuffer(cb, 0);
+  vkResetFences(c->gpu->dev, 1, &c->fences[slots[0]]);
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cb, &bi);
+  VkBufferCopy cps[NCCL_STEPS];
+  int ncp = 0, last = -1;
+  for (int i = 0; i < n; i++) {
+    if (sizes[i] <= 0) continue;
+    VkDeviceSize off = (VkDeviceSize)slots[i] * stepSize;
+    cps[ncp++] = VkBufferCopy{c->srcOff + off, c->dstOff + off, (VkDeviceSize)sizes[i]};
+    last = i;
+  }
+  if (ncp > 0) {
+    vkCmdCopyBuffer(cb, c->src.b, c->dst.b, ncp, cps);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkDeviceSize sz = (VkDeviceSize)sizes[last], nb = sz < 4 ? sz : 4;
+    VkBufferCopy rb{c->dstOff + (VkDeviceSize)slots[last] * stepSize + sz - nb, 0, nb};
+    vkCmdCopyBuffer(cb, c->dst.b, c->scratch.b, 1, &rb);
+  }
+  vkEndCommandBuffer(cb);
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cb;
+  VkResult r;
+  {
+    std::lock_guard<std::mutex> lk(*c->lane->lock);
+    r = vkQueueSubmit(c->lane->q, 1, &si, c->fences[slots[0]]);
+  }
+  if (r != VK_SUCCESS) {
+    WARN("DRMShare: vkQueueSubmit: VkResult %d", (int)r);
+    return ncclSystemError;
+  }
+  return ncclSuccess;
+}
+
 // The progress loop (both modes): like p2pSendProxyProgress in copy-engine mode. No CUDA call here.
 ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args) {
   if (args->state == ncclProxyOpReady) {
@@ -1063,13 +1122,34 @@ ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyA
         WARN("DRMShare: protocol %d is not carried (Simple only); NCCL_DRMSHARE_NET_SIMPLE must be on", proto);
         return ncclInternalError;
       }
-      if (sub->transmitted < sub->done + NCCL_STEPS && sub->transmitted < sub->nsteps) {
-        int buffSlot = (sub->base + sub->transmitted) % NCCL_STEPS;
-        volatile struct ncclConnFifo* connFifo = c->posted->connFifo;
-        volatile uint64_t* postedTail = &c->posted->tail;
-        if (*postedTail > sub->base + sub->transmitted) {  // the sender's kernel has posted this step
-          NCCLCHECK(copierSubmit(c, buffSlot, stepSize, connFifo[buffSlot].size));
-          sub->transmitted += args->sliceSteps;
+      volatile struct ncclConnFifo* connFifo = c->posted->connFifo;
+      volatile uint64_t* postedTail = &c->posted->tail;
+      int batch = (c->mode == DRMSHARE_PUSH && c->order == DRMSHARE_ORDER_READBACK) ? drmshareBatchSetting() : 1;
+      if (batch == 1) {
+        if (sub->transmitted < sub->done + NCCL_STEPS && sub->transmitted < sub->nsteps) {
+          int buffSlot = (sub->base + sub->transmitted) % NCCL_STEPS;
+          if (*postedTail > sub->base + sub->transmitted) {  // the sender's kernel has posted this step
+            NCCLCHECK(copierSubmit(c, buffSlot, stepSize, connFifo[buffSlot].size));
+            c->units[buffSlot] = 1;
+            sub->transmitted += args->sliceSteps;
+            args->idle = 0;
+          }
+        }
+      } else {
+        // every step the kernel has posted, up to `batch`, in one submission
+        int slots[NCCL_STEPS], sizes[NCCL_STEPS], n = 0;
+        uint64_t posted = *postedTail;
+        while (n < batch && sub->transmitted + (uint64_t)n * args->sliceSteps < sub->done + NCCL_STEPS &&
+               sub->transmitted + (uint64_t)n * args->sliceSteps < (uint64_t)sub->nsteps &&
+               posted > sub->base + sub->transmitted + (uint64_t)n * args->sliceSteps) {
+          slots[n] = (sub->base + sub->transmitted + (uint64_t)n * args->sliceSteps) % NCCL_STEPS;
+          sizes[n] = connFifo[slots[n]].size;
+          n++;
+        }
+        if (n > 0) {
+          NCCLCHECK(copierSubmitBatch(c, slots, sizes, n, stepSize));
+          c->units[slots[0]] = n;
+          sub->transmitted += (uint64_t)n * args->sliceSteps;
           args->idle = 0;
         }
       }
@@ -1077,7 +1157,7 @@ ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyA
         int buffSlot = (sub->base + sub->done) % NCCL_STEPS;
         VkResult r = vkGetFenceStatus(c->gpu->dev, c->fences[buffSlot]);
         if (r == VK_SUCCESS) {
-          sub->done += args->sliceSteps;
+          sub->done += (uint64_t)(c->units[buffSlot] > 0 ? c->units[buffSlot] : 1) * args->sliceSteps;
           __sync_synchronize();
           c->shared->recvMem.tail = sub->base + sub->done;  // the receiver's kernel polls this
           args->idle = 0;
