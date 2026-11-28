@@ -1029,6 +1029,20 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     comm->buffSizes[p] = envs[p] != -2 ? envs[p] : defaults[p];
   }
+  // DRMShare fork: the large lane's copy engine moves NCCL's Simple steps faster in bigger pieces. With
+  // NCCL_DRMSHARE_TRANSPORT=1 and no NCCL_BUFFSIZE, every communicator but the small lane's companion gets
+  // NCCL_DRMSHARE_BUFFSIZE (default 16 MiB: 2 MiB steps, +4-10 % at 64-256 MiB on three RTX 3090s, and level with CUDA
+  // P2P through a chipset slot; 0 keeps NCCL's 4 MiB). Stock NCCL through host memory gains nothing from it.
+  if (envs[NCCL_PROTO_SIMPLE] == -2) {
+    const char* tr = ncclGetEnv("NCCL_DRMSHARE_TRANSPORT");
+    const char* bs = ncclGetEnv("NCCL_DRMSHARE_BUFFSIZE");
+    bool small = comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0;
+    long long v = bs ? strtoll(bs, NULL, 0) : (16LL << 20);
+    if (tr && atoi(tr) != 0 && !small && v > 0 && v <= (1LL << 30)) {
+      comm->buffSizes[NCCL_PROTO_SIMPLE] = (int)v;
+      INFO(NCCL_INIT, "DRMShare: Simple buffer %lld bytes for this communicator (NCCL_DRMSHARE_BUFFSIZE)", v);
+    }
+  }
 
   if (comm->nNodes > 1) {
     int ratio = 1;
@@ -2999,8 +3013,16 @@ ncclResult_t ncclDrmshareFinish() {
   std::vector<ncclComm_t> small(comms.size(), nullptr);
   drmshareInternal = 1;
   ncclResult_t r = ncclGroupStartInternal();
-  for (size_t i = 0; r == ncclSuccess && i < comms.size(); i++)
-    r = ncclCommSplit(comms[i], 0, comms[i]->rank, &small[i], NULL);
+  for (size_t i = 0; r == ncclSuccess && i < comms.size(); i++) {
+    // the parent's settings, named so that init keeps NCCL's buffer sizes for it (ncclComputeBuffSizes); not when the
+    // parent shares its resources (splitShare): the companion then runs on the parent's proxy and its buffer sizes
+    ncclConfig_t cfg = comms[i]->config, init = NCCL_CONFIG_INITIALIZER;
+    cfg.size = init.size;  // the stored config lacks what ncclParseCommConfig checks
+    cfg.magic = init.magic;
+    cfg.version = init.version;
+    if (!comms[i]->config.splitShare) cfg.commName = "drmshare-small";
+    r = ncclCommSplit(comms[i], 0, comms[i]->rank, &small[i], &cfg);
+  }
   ncclResult_t r2 = ncclGroupEndInternal();
   drmshareInternal = 0;
   if (r == ncclSuccess) r = r2;
