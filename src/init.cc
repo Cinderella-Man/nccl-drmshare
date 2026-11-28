@@ -926,6 +926,12 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->shmDev = statbuf.st_dev;
 #endif
   info->busId = comm->busId;
+  info->drmshare = ncclParamDrmshareTransport() ? 1 : 0;  // DRMShare fork: who may take part in the pair check
+  {  // DRMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
+    const char* bs = ncclGetEnv("NCCL_DRMSHARE_BUFFSIZE");
+    long long v = bs ? strtoll(bs, NULL, 0) : (16LL << 20);
+    info->drmshareBuffSize = (info->drmshare && ncclGetEnv("NCCL_BUFFSIZE") == NULL && v > 0 && v <= (1LL << 30)) ? v : 0;
+  }
   CUCHECK(cuDeviceGetUuid((CUuuid*)&info->gpuUuid, currentDev));
 
   NCCLCHECK(ncclGpuGdrSupport(comm, &info->gdrSupport));
@@ -1033,14 +1039,20 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
   // NCCL_DRMSHARE_TRANSPORT=1 and no NCCL_BUFFSIZE, every communicator but the small lane's companion gets
   // NCCL_DRMSHARE_BUFFSIZE (default 16 MiB: 2 MiB steps, +4-10 % at 64-256 MiB on three RTX 3090s, and level with CUDA
   // P2P through a chipset slot; 0 keeps NCCL's 4 MiB). Stock NCCL through host memory gains nothing from it.
-  if (envs[NCCL_PROTO_SIMPLE] == -2) {
-    const char* tr = ncclGetEnv("NCCL_DRMSHARE_TRANSPORT");
-    const char* bs = ncclGetEnv("NCCL_DRMSHARE_BUFFSIZE");
+  // Both ends of every connection must use the same size (a rank with 4 MiB next to one with 16 MiB overruns the shared
+  // buffers: an illegal memory access), so the size changes only when every rank asks for the same one (all-gathered
+  // peer info, ncclPeerInfo::drmshareBuffSize); otherwise every rank keeps NCCL's.
+  if (envs[NCCL_PROTO_SIMPLE] == -2 && comm->peerInfo) {
     bool small = comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0;
-    long long v = bs ? strtoll(bs, NULL, 0) : (16LL << 20);
-    if (tr && atoi(tr) != 0 && !small && v > 0 && v <= (1LL << 30)) {
+    int64_t v = comm->peerInfo[0].drmshareBuffSize;
+    for (int r = 1; r < comm->nRanks && v > 0; r++)
+      if (comm->peerInfo[r].drmshareBuffSize != v) v = 0;
+    if (!small && v > 0) {
       comm->buffSizes[NCCL_PROTO_SIMPLE] = (int)v;
-      INFO(NCCL_INIT, "DRMShare: Simple buffer %lld bytes for this communicator (NCCL_DRMSHARE_BUFFSIZE)", v);
+      INFO(NCCL_INIT, "DRMShare: Simple buffer %lld bytes for this communicator (NCCL_DRMSHARE_BUFFSIZE)", (long long)v);
+    } else if (!small && comm->peerInfo[comm->rank].drmshareBuffSize > 0) {
+      INFO(NCCL_INIT, "DRMShare: not every rank asks for the same Simple buffer (NCCL_DRMSHARE_TRANSPORT / "
+           "NCCL_DRMSHARE_BUFFSIZE differ): NCCL's size for this communicator");
     }
   }
 
@@ -3030,13 +3042,24 @@ ncclResult_t ncclDrmshareFinish() {
     WARN("NCCL_DRMSHARE_SPLIT_BYTES: splitting the companion communicators failed (%d)", (int)r);
     return r;
   }
-  const char* tr = ncclGetEnv("NCCL_DRMSHARE_TRANSPORT");
-  bool useDrmshareTransport = tr != NULL && atoi(tr) != 0;
   for (size_t i = 0; i < comms.size(); i++) {
     // large lane: the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1; SHM only for the pairs it refuses, tried after it:
-    // transport.cc) or the network (a net plugin); small lane: SHM
-    comms[i]->drmshareTransportMask = useDrmshareTransport ? ((1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM))
-                                                   : (((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE));
+    // transport.cc) or the network (a net plugin); small lane: SHM. Decided from every rank's setting (all-gathered
+    // peer info), so that both ends of a connection try the same transports: a rank without the transport next to
+    // ranks with it would otherwise look for the network while its peers take SHM ("No transport found"). Mixed: the
+    // large lane uses NCCL's own transports on every rank.
+    int withDrm = 0, n = comms[i]->nRanks;
+    for (int r = 0; r < n; r++) withDrm += comms[i]->peerInfo[r].drmshare ? 1 : 0;
+    int mask;
+    if (withDrm == n) mask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM);
+    else if (withDrm == 0) mask = ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE);
+    else {
+      mask = ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_DRMSHARE);
+      if (comms[i]->rank == 0)
+        WARN("NCCL_DRMSHARE_TRANSPORT is set on %d of %d ranks: the large lane uses NCCL's own transports (set it on every "
+             "rank)", withDrm, n);
+    }
+    comms[i]->drmshareTransportMask = mask;
     small[i]->drmshareTransportMask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);
     comms[i]->drmshareSmall = small[i];
     comms[i]->drmshareSplitBytes = split;

@@ -1178,37 +1178,42 @@ ncclResult_t copierProgress(struct ncclProxyState* proxyState, struct ncclProxyA
 
 }  // namespace
 
-// ------------------------------------------------------------ the pair check across processes (collective, at init)
-// Called from initTransportsRank once the proxies run, before any connection. For every pair of ranks on this host
-// whose GPUs are driven by different processes, both directions are checked as drmsharePair does within a process:
-// each rank exports a 4 MiB region of its memory to each such peer (the peer proxy's Unix socket), the fd numbers are
-// all-gathered, each rank writes its pattern into the regions exported to it and reads the end back, a barrier, each
-// rank checks every word of its own regions, and the rows of results are all-gathered: both ends of every pair read the
-// same answer in canConnect. Which pairs take part depends only on the all-gathered peer info, so every rank enters the
-// collective steps or none does. NCCL_DRMSHARE_TRANSPORT must be the same on every rank, as for the companion split.
-// NCCL_DRMSHARE_TEST_REFUSE=<a>,<b> names ranks here (in one process it names CUDA devices).
+// ------------------------------------------------------------ the pair check across processes (at init)
+// Called from initTransportsRank once the proxies run, before any connection. For every GPU on this host that another
+// process drives (and whose rank runs the transport: ncclPeerInfo::drmshare), both directions are checked as
+// drmsharePair does within one process, pairwise over the bootstrap (no collective, nothing all-gathered: the cost
+// grows with the GPUs of one host, not with the job):
+//   1. a token each way: both have their proxy running;
+//   2. each exports a 4 MiB region of its memory to the other's process (the peer proxy's Unix socket) and sends the fd
+//      number there;
+//   3. each writes its pattern into the other's region with its copy engine and reads the end back, then tells the
+//      other "my writes are done" (and whether its read-back was right);
+//   4. each checks every word of its own region and tells the other whether the writes landed.
+// Both ends then hold the same four answers and decide the same; canConnect reads the result. A rank without the
+// transport is never a peer here, so it cannot leave the others waiting. NCCL_DRMSHARE_TEST_REFUSE=<a>,<b> names ranks
+// here (in one process it names CUDA devices).
 static const int DRMSHARE_TAG = 0x5d3a0100;
 ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm) {
   if (ncclParamDrmshareTransport() == 0) return ncclSuccess;
   const int n = comm->nRanks, me = comm->rank;
   struct ncclPeerInfo* pi = comm->peerInfo;
-  auto cross = [&](int a, int b) {
-    return a != b && pi[a].hostHash == pi[b].hostHash && pi[a].pidHash != pi[b].pidHash && pi[a].busId != pi[b].busId;
-  };
-  bool any = false;
-  for (int a = 0; a < n && !any; a++)
-    for (int b = a + 1; b < n && !any; b++) any = cross(a, b);
-  if (!any) return ncclSuccess;
-  uint64_t t0 = clockNano();
-  NCCLCHECK(ncclCalloc(&comm->drmsharePairs, (size_t)n * n));
   std::vector<int> peers;
   for (int q = 0; q < n; q++)
-    if (cross(me, q)) peers.push_back(q);
-  DrmshareGpu* g = peers.empty() ? nullptr : drmshareGpu(comm->cudaDev);
-  std::vector<std::string> why(n);            // what failed on this side, per peer
-  std::vector<DrmshareMem> region(n);         // my region for each peer
-  std::vector<int> fdRow(n, -1);              // ... as an fd number in that peer's process
-  NCCLCHECK(bootstrapBarrier(comm->bootstrap, me, n, DRMSHARE_TAG));  // every rank's proxy is up
+    if (q != me && pi[q].drmshare && pi[q].hostHash == pi[me].hostHash && pi[q].pidHash != pi[me].pidHash &&
+        pi[q].busId != pi[me].busId)
+      peers.push_back(q);
+  if (peers.empty()) return ncclSuccess;
+  uint64_t t0 = clockNano();
+  NCCLCHECK(ncclCalloc(&comm->drmsharePairs, n));
+  DrmshareGpu* g = drmshareGpu(comm->cudaDev);
+  void* bs = comm->bootstrap;
+  std::vector<std::string> why(n);    // what failed on this side, per peer
+  std::vector<DrmshareMem> region(n); // my region for each peer
+  std::vector<int> fdOut(n, -1), fdIn(n, -1);
+  std::vector<int8_t> wrote(n, 0), theyWrote(n, 0), landed(n, 0), mineLanded(n, 0);
+  int token = 1, got = 0;
+  for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, DRMSHARE_TAG, &token, sizeof token));
+  for (int q : peers) NCCLCHECK(bootstrapRecv(bs, q, DRMSHARE_TAG, &got, sizeof got));
   char buf[160];
   for (int q : peers) {
     if (g == nullptr) {
@@ -1227,57 +1232,48 @@ ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm) {
       region[q] = DrmshareMem{};
       continue;
     }
-    fdRow[q] = drmshareSendFd(comm, q, fd);
-    if (fdRow[q] < 0) why[q] = "handing its memory to the other process failed (the proxy's Unix socket)";
+    fdOut[q] = drmshareSendFd(comm, q, fd);
+    if (fdOut[q] < 0) why[q] = "handing its memory to the other process failed (the proxy's Unix socket)";
   }
-  std::vector<int> fdAll((size_t)n * n, -1);
-  memcpy(&fdAll[(size_t)me * n], fdRow.data(), n * sizeof(int));
-  NCCLCHECK(bootstrapAllGather(comm->bootstrap, fdAll.data(), n * sizeof(int)));
-  std::vector<int8_t> row(n, 0);  // bit 0: my write into q's region read back right; bit 1: q's write into mine landed
+  for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, DRMSHARE_TAG + 1, &fdOut[q], sizeof(int)));
+  for (int q : peers) NCCLCHECK(bootstrapRecv(bs, q, DRMSHARE_TAG + 1, &fdIn[q], sizeof(int)));
   for (int q : peers) {  // writer half
-    int fd = fdAll[(size_t)q * n + me];
-    if (fd < 0) {
+    if (fdIn[q] < 0) {
       if (why[q].empty()) why[q] = "the other process could not share its memory (see its warning)";
       continue;
     }
     if (g == nullptr) {
-      close(fd);
+      close(fdIn[q]);
       continue;
     }
-    std::string w = probeWrite(g, fd, drmshareProbePattern(comm->commHash, me, q));
-    if (w.empty()) row[q] |= 1;
+    std::string w = probeWrite(g, fdIn[q], drmshareProbePattern(comm->commHash, me, q));
+    if (w.empty()) wrote[q] = 1;
     else if (why[q].empty()) why[q] = "writing into its memory: " + w;
   }
-  NCCLCHECK(bootstrapBarrier(comm->bootstrap, me, n, DRMSHARE_TAG + 1));
-  for (int q : peers) {  // owner half
+  for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, DRMSHARE_TAG + 2, &wrote[q], 1));
+  for (int q : peers) {  // owner half, once q's writes are done
+    NCCLCHECK(bootstrapRecv(bs, q, DRMSHARE_TAG + 2, &theyWrote[q], 1));
     if (region[q].m == VK_NULL_HANDLE) continue;
     std::string o = probeOwn(g, region[q], drmshareProbePattern(comm->commHash, q, me));
-    if (o.empty()) row[q] |= 2;
+    if (o.empty()) landed[q] = 1;
     else if (why[q].empty()) why[q] = "its writes into this GPU: " + o;
     freeMem(g, region[q]);
   }
-  std::vector<int8_t> bits((size_t)n * n, 0);
-  memcpy(&bits[(size_t)me * n], row.data(), n);
-  NCCLCHECK(bootstrapAllGather(comm->bootstrap, bits.data(), n));
+  for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, DRMSHARE_TAG + 3, &landed[q], 1));
+  for (int q : peers) NCCLCHECK(bootstrapRecv(bs, q, DRMSHARE_TAG + 3, &mineLanded[q], 1));
   const char* tr = getenv("NCCL_DRMSHARE_TEST_REFUSE");
   int ra = -1, rb = -1;
   if (tr == nullptr || sscanf(tr, "%d,%d", &ra, &rb) != 2) ra = rb = -1;
-  int nOk = 0, nPairs = 0;
-  for (int a = 0; a < n; a++)
-    for (int b = 0; b < n; b++) {
-      if (!cross(a, b)) continue;
-      bool ok = (bits[(size_t)a * n + b] & 3) == 3 && (bits[(size_t)b * n + a] & 3) == 3;
-      if ((a == ra && b == rb) || (a == rb && b == ra)) ok = false;
-      comm->drmsharePairs[(size_t)a * n + b] = ok ? 1 : 0;
-    }
-  int order = drmshareOrderSetting();
+  int order = drmshareOrderSetting(), nOk = 0;
   char myBus[32] = "?";
   int64ToBusId(pi[me].busId, myBus);
   for (int q : peers) {
+    bool refused = (me == ra && q == rb) || (me == rb && q == ra);
+    bool ok = wrote[q] && mineLanded[q] && theyWrote[q] && landed[q] && !refused;  // the same four answers on both ends
+    comm->drmsharePairs[q] = ok ? 1 : 0;
     char qBus[32] = "?";
     int64ToBusId(pi[q].busId, qBus);
-    nPairs++;
-    if (comm->drmsharePairs[(size_t)me * n + q]) {
+    if (ok) {
       nOk++;
       DrmshareLink la = drmshareLinkBus(myBus), lb = drmshareLinkBus(qBus);
       if (me < q)
@@ -1290,17 +1286,17 @@ ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm) {
              "wrong values through on slow links; use readback (the default)", s.at, s.gts, s.width, me, q);
       }
     } else {
-      bool refused = (me == ra && q == rb) || (me == rb && q == ra);
+      if (why[q].empty())
+        why[q] = refused ? "refused by NCCL_DRMSHARE_TEST_REFUSE"
+                 : !theyWrote[q] ? "the other process could not write into this GPU (see its warning)"
+                                 : "this GPU's writes did not land in the other one (see its warning)";
       bool lost = why[q].find("did not land") != std::string::npos || why[q].find("reading back") != std::string::npos;
       WARN("DRMShare: rank %d (%s) and rank %d (%s), another process: %s. This pair goes through host memory instead%s",
-           me, myBus, q, qBus,
-           refused ? "refused by NCCL_DRMSHARE_TEST_REFUSE"
-                   : (!why[q].empty() ? why[q].c_str() : "the check failed on the other side (see its warning)"),
-           lost ? " (two cards behind one chipset cannot reach each other)" : "");
+           me, myBus, q, qBus, why[q].c_str(), lost ? " (two cards behind one chipset cannot reach each other)" : "");
     }
   }
-  INFO(NCCL_INIT, "DRMShare: pair check across processes on rank %d: %d of %d pairs usable, %.2f s", me, nOk, nPairs,
-       (clockNano() - t0) / 1e9);
+  INFO(NCCL_INIT, "DRMShare: pair check across processes on rank %d: %d of %zu pairs usable, %.2f s", me, nOk,
+       peers.size(), (clockNano() - t0) / 1e9);
   return ncclSuccess;
 }
 
@@ -1316,7 +1312,7 @@ static ncclResult_t drmshareCanConnect(int* ret, struct ncclComm* comm, struct n
     return ncclSuccess;
   }
   // another process: the collective pair check at init (ncclDrmshareInitPairs) decided for both ends
-  *ret = (comm->drmsharePairs && comm->drmsharePairs[(size_t)info1->rank * comm->nRanks + info2->rank]) ? 1 : 0;
+  *ret = (comm->drmsharePairs && info1->rank == comm->rank && comm->drmsharePairs[info2->rank]) ? 1 : 0;
   return ncclSuccess;
 }
 
