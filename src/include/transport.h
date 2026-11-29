@@ -34,6 +34,10 @@ extern struct ncclTransport collNetTransport;
 extern struct ncclTransport drmshareTransport;  // DRMShare fork
 ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm);  // DRMShare fork: the pair check across processes (init)
 int64_t ncclParamDrmshareTransport();                       // DRMShare fork: NCCL_DRMSHARE_TRANSPORT
+// DRMShare fork (NCCL_DRMSHARE_OVER_P2P): the large lane tries DRMShare before CUDA P2P between these two GPUs
+bool ncclDrmshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2);
+int drmshareOverP2pSetting();
+const char* drmshareOverP2pName();
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations
@@ -80,6 +84,7 @@ struct ncclPeerInfo {
   uint32_t cftUnicastCliqueId;
   int drmshare;  // DRMShare fork: this rank runs the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1)
   int64_t drmshareBuffSize;  // DRMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
+  int drmshareOverP2p;  // DRMShare fork: NCCL_DRMSHARE_OVER_P2P on this rank (-1 auto, 0, 1)
   uint32_t cftMulticastCliqueId;
 };
 
