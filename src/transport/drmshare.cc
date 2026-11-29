@@ -1484,10 +1484,10 @@ static ncclResult_t drmshareRecvConnect(struct ncclComm* comm, struct ncclConnec
   drmshareConnectInfo* info = (drmshareConnectInfo*)connectInfo;
   if (info->magic != DRMSHARE_MAGIC || info->xproc != res->xproc) return ncclInternalError;
   if (res->xproc) {  // the sender's shareable block: head, tail, then where its kernel posts steps
-    void *host = nullptr, *dev = nullptr;
-    NCCLCHECK(ncclShmImportShareableBuffer(comm, info->rank, &info->shmDesc, &host, &dev, &res->shmDesc));
+    void *host = nullptr, *dptr = nullptr;
+    NCCLCHECK(ncclShmImportShareableBuffer(comm, info->rank, &info->shmDesc, &host, &dptr, &res->shmDesc));
     res->shared = (struct drmshareShared*)host;
-    res->sharedDev = (struct drmshareShared*)dev;
+    res->sharedDev = (struct drmshareShared*)(dptr ? dptr : host);
   } else {
     if (info->shared == nullptr) return ncclInternalError;
     res->shared = res->sharedDev = info->shared;
@@ -1559,12 +1559,12 @@ static ncclResult_t drmshareSendProxySetup(struct ncclProxyConnection* connectio
     // One block the receiver's process maps too (as the P2P transport's copy-engine mode shares its head and tail):
     // [drmshareShared: head, tail][ncclRecvMem: the sender kernel's posted tail and step sizes, read by a pulling receiver]
     size_t bytes = sizeof(struct drmshareShared) + sizeof(struct ncclRecvMem);
-    void *host = nullptr, *dev = nullptr;
-    NCCLCHECK(ncclShmAllocateShareableBuffer(bytes, !proxyState->cuMemHostEnabled, &p->shmDesc, &host, &dev));
+    void *host = nullptr, *dptr = nullptr;
+    NCCLCHECK(ncclShmAllocateShareableBuffer(bytes, !proxyState->cuMemHostEnabled, &p->shmDesc, &host, &dptr));
     memset(host, 0, bytes);
     p->shared = (struct drmshareShared*)host;
     p->ceRecvMem = (struct ncclRecvMem*)(p->shared + 1);
-    p->sharedDev = (struct drmshareShared*)(dev ? dev : host);
+    p->sharedDev = (struct drmshareShared*)(dptr ? dptr : host);
     p->ceRecvMemDev = (struct ncclRecvMem*)(p->sharedDev + 1);
   } else {
     NCCLCHECK(ncclCudaHostCalloc(&p->ceRecvMem, 1));
