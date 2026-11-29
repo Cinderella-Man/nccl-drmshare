@@ -869,6 +869,9 @@ struct ncclComm {
   // DRMShare fork: per peer rank, 1 where the pair check passed between this rank's GPU and that rank's, driven by
   // another process on this host (ncclDrmshareInitPairs, at init); NULL when there is no such peer or the transport is off.
   int8_t* drmsharePairs;
+  // DRMShare fork (NCCL_DRMSHARE_AUTO_PULL=1): read or write mode for every DRMShare connection of this communicator on
+  // this host, 0 = not decided yet, 1 = write mode, 2 = read mode (drmshareReadMode in transport/drmshare.cc).
+  int8_t drmshareReadMode;
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
   int gpuCftSupport;

@@ -39,6 +39,7 @@
 #include <vulkan/vulkan.h>
 #include <unistd.h>
 #include <cctype>
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -657,11 +658,11 @@ bool drmshareLinkFast(const DrmshareLink& l) { return l.known && l.gts >= 8.0 &&
 // On some boards a card cannot write into another one faster than through host memory, while reading across is fast:
 // two cards on CPU ports of an x16 slot split four ways on an AMD B550 with a Ryzen 3000 (2026-11-29: writes 2.11 GB/s,
 // as host memory, reads 2.76). The pair check then times both ways, both cards at once as a ring moves data, and lets
-// both receivers pull (fetch their data) when reading is clearly faster (NCCL_DRMSHARE_AUTO_PULL, default 1). Only
-// between two cards that sit directly on CPU root ports: reads through an AMD chipset are slow (0.9 GB/s), and two
-// cards reading each other through a B550's chipset reset the machine (2026-11-29), so the read timing never runs
-// there. Never with NCCL_DRMSHARE_NOREAD set (the user decides), NCCL_DRMSHARE_CHECK=0 or an ordering other than
-// readback.
+// both receivers pull (fetch their data) when reading is clearly faster (NCCL_DRMSHARE_AUTO_PULL, default 1) and
+// every other pair of the communicator's GPUs on this host reads faster too (drmshareMachineMode). Only between two
+// cards that sit directly on CPU root ports: reads through an AMD chipset are slow (0.9 GB/s), and two cards reading
+// each other through a B550's chipset reset the machine (2026-11-29), so the read timing never runs there. Never with
+// NCCL_DRMSHARE_NOREAD set (the user decides), NCCL_DRMSHARE_CHECK=0 or an ordering other than readback.
 const double DRMSHARE_PULL_MARGIN = 1.15;  // reading must be at least this much faster
 const VkDeviceSize DRMSHARE_TIME_BYTES = 4 << 20;
 // 128 MiB per card per timing: with 32 MiB the writes on the split slot varied between runs (read/write 1.04-1.22,
@@ -669,17 +670,22 @@ const VkDeviceSize DRMSHARE_TIME_BYTES = 4 << 20;
 // the all-reduce itself (2026-11-29). Two timed rounds after a warm-up round; about 0.3 s per pair that qualifies.
 const int DRMSHARE_TIME_COPIES = 32;
 const int DRMSHARE_TIME_ROUNDS = 2;
-bool drmshareAutoPullAllowed() {
+// NCCL_DRMSHARE_AUTO_PULL: 1 (the default) read mode only when every pair of the communicator's GPUs on the machine
+// reads faster (drmshareReadMode), 2 each pair on its own (a card may then pull on one pair and push on another),
+// 0 never. 0 here also when the automatic choice cannot run (NOREAD, CHECK=0, release ordering).
+int drmshareAutoPullSetting() {
   static int v = -1;
   if (v < 0) {
     const char* e = getenv("NCCL_DRMSHARE_AUTO_PULL");
     const char* nr = getenv("NCCL_DRMSHARE_NOREAD");
     const char* ck = getenv("NCCL_DRMSHARE_CHECK");
-    v = (!e || atoi(e) != 0) && !(nr && nr[0]) && !(ck && strcmp(ck, "0") == 0) &&
-        drmshareOrderSetting() == DRMSHARE_ORDER_READBACK;
+    int s = e ? atoi(e) : 1;
+    if (s != 0 && s != 2) s = 1;
+    v = (!(nr && nr[0]) && !(ck && strcmp(ck, "0") == 0) && drmshareOrderSetting() == DRMSHARE_ORDER_READBACK) ? s : 0;
   }
   return v;
 }
+bool drmshareAutoPullAllowed() { return drmshareAutoPullSetting() != 0; }
 // Directly on a CPU root port: the card's sysfs path holds one PCI bridge (the root port) above it; a chipset or a
 // PCIe switch adds more (0000:00:01.2/0000:02:00.2/0000:03:00.0/0000:04:00.0 for a card behind a B550's chipset).
 bool drmshareOnRootPort(const char* busId) {
@@ -1463,6 +1469,40 @@ bool drmshareTimeAcross(struct ncclComm* comm, int q, DrmshareGpu* g, double* wG
   return true;
 }
 
+// ------------------------------------------------------------ read or write: one choice for the host
+// The timing decides per pair whether reading across is faster. A GPU whose pairs disagree pulls its incoming data on
+// one pair and pushes its outgoing data on another: in a ring its copy engine then carries two hops while a
+// neighbour's carries none (a B550 board, 2026-11-29: RTX 2060 behind the chipset, RTX 3090 and Tesla V100 on the split
+// CPU slot, only 3090 + V100 reading faster; the V100 pulled from the 3090 and pushed to the 2060, and all three ran
+// 1-6 % behind write mode). So (NCCL_DRMSHARE_AUTO_PULL=1, the default) read mode only when every DRMShare pair of the
+// communicator's GPUs on this host reads faster: every copy engine then carries its incoming hops, as in write mode
+// its outgoing ones. Pairs the pair check refused go through host memory (no copy engine of theirs) and do not count.
+static int drmsharePairCode(const DrmsharePair& p) { return !p.ok ? 0 : p.pull ? 2 : 1; }
+
+// ranks: this host's GPUs in the communicator; at(a, b): drmsharePairCode of ranks a and b, or -1 (no such pair).
+// Returns 2 (read mode) or 1 (write mode).
+template <typename F>
+static int drmshareMachineMode(struct ncclComm* comm, const std::vector<int>& ranks, F at) {
+  int usable = 0, faster = 0, slowA = -1, slowB = -1;
+  for (size_t i = 0; i < ranks.size(); i++)
+    for (size_t j = i + 1; j < ranks.size(); j++) {
+      int c = at(ranks[i], ranks[j]);
+      if (c <= 0) continue;
+      usable++;
+      if (c == 2) faster++;
+      else if (slowA < 0) slowA = ranks[i], slowB = ranks[j];
+    }
+  int mode = usable > 0 && faster == usable ? 2 : 1;
+  if (mode == 2)
+    INFO(NCCL_INIT, "DRMShare: rank %d: read mode on every pair (all %d pairs of this host's %zu GPUs read faster; "
+         "NCCL_DRMSHARE_AUTO_PULL=0 turns it off)", comm->rank, usable, ranks.size());
+  else if (faster > 0)
+    INFO(NCCL_INIT, "DRMShare: rank %d: write mode on every pair: %d of %d pairs of this host's %zu GPUs read faster, "
+         "ranks %d and %d do not (a GPU pulling on one pair and pushing on another carries two hops of a ring; "
+         "NCCL_DRMSHARE_AUTO_PULL=2 lets each pair choose)", comm->rank, faster, usable, ranks.size(), slowA, slowB);
+  return mode;
+}
+
 // ------------------------------------------------------------ the pair check across processes (at init)
 // Called from initTransportsRank once the proxies run, before any connection. For every GPU on this host that another
 // process drives (and whose rank runs the transport: ncclPeerInfo::drmshare), both directions are checked as
@@ -1580,6 +1620,22 @@ ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm) {
            me, myBus, q, qBus, why[q].c_str(), lost ? " (two cards behind one chipset cannot reach each other)" : "");
     }
   }
+  // Ranks of this process on this host with the transport (mixed layouts, e.g. two GPUs in one process and a third in
+  // another): with one read/write choice for the host (NCCL_DRMSHARE_AUTO_PULL=1) their pairs are checked and timed
+  // here (drmsharePair, once per process) instead of at their first connection, before the timing across processes
+  // below, so that no timing across processes runs on one of their GPUs at the same time.
+  std::vector<int> mates;
+  for (int q = 0; q < n; q++)
+    if (q != me && pi[q].drmshare && pi[q].hostHash == pi[me].hostHash && pi[q].pidHash == pi[me].pidHash &&
+        pi[q].busId != pi[me].busId)
+      mates.push_back(q);
+  bool machine = drmshareAutoPullSetting() == 1;
+  if (machine) {
+    std::vector<int> local{me};
+    local.insert(local.end(), mates.begin(), mates.end());
+    for (size_t i = 0; i < local.size(); i++)
+      for (size_t j = i + 1; j < local.size(); j++) drmsharePair(pi[local[i]].cudaDev, pi[local[j]].cudaDev);
+  }
   // Read or write (NCCL_DRMSHARE_AUTO_PULL): every usable pair whose GPUs both sit on CPU root ports is timed both
   // ways, pairwise in one global order of pairs (lower rank, then higher: no two processes wait on each other in a
   // circle). A usable pair is usable on both ends, so both ends walk the same pairs.
@@ -1606,16 +1662,80 @@ ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm) {
       if (me < q) {
         if (timed)
           INFO(NCCL_INIT, "DRMShare: rank %d and rank %d, both ways at once: writing across %.2f GB/s, reading across "
-               "%.2f GB/s: %s", me, q, w, r, pull ? "read mode (each GPU fetches its data; NCCL_DRMSHARE_AUTO_PULL=0 "
-               "turns it off)" : "write mode");
+               "%.2f GB/s: %s", me, q, w, r, !pull ? "write mode"
+               : drmshareAutoPullSetting() == 2 ? "read mode (each GPU fetches its data; NCCL_DRMSHARE_AUTO_PULL=0 "
+                                                  "turns it off)"
+                                                : "reading is faster (read mode if every pair on this host is)");
         else
           INFO(NCCL_INIT, "DRMShare: rank %d and rank %d: timing both ways failed: write mode", me, q);
       }
     }
   }
+  // One choice for the host (drmshareMachineMode): every rank sends every peer its row (each of its pairs: 0 refused,
+  // 1 usable, 2 usable and reading faster, -1 none; the GPUs of this process included), pairwise, before anyone
+  // applies the rule. Every process then sees every pair of this host's GPUs and decides the same. Always exchanged
+  // (a few bytes), so a setting or a GPU without Vulkan on one side cannot leave the other waiting.
+  std::vector<std::vector<int8_t>> rows(n);
+  rows[me].assign(n, -1);
+  for (int q : peers) rows[me][q] = comm->drmsharePairs[q];
+  if (machine)
+    for (int q : mates) rows[me][q] = drmsharePairCode(drmsharePair(comm->cudaDev, pi[q].cudaDev));
+  for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, DRMSHARE_TIME_TAG + 6, rows[me].data(), n));
+  for (int q : peers) {
+    rows[q].assign(n, -1);
+    NCCLCHECK(bootstrapRecv(bs, q, DRMSHARE_TIME_TAG + 6, rows[q].data(), n));
+  }
+  if (machine) {
+    std::vector<int> ranks{me};  // this host's GPUs in this communicator that run the transport
+    ranks.insert(ranks.end(), peers.begin(), peers.end());
+    ranks.insert(ranks.end(), mates.begin(), mates.end());
+    std::sort(ranks.begin(), ranks.end());
+    auto isPeer = [&](int r) { return !rows[r].empty() && r != me; };
+    auto at = [&](int a, int b) -> int {  // what the pair check decided for ranks a and b, wherever it ran
+      if (a == me) return rows[me][b];
+      if (b == me) return rows[me][a];
+      if (isPeer(a)) return rows[a][b];
+      if (isPeer(b)) return rows[b][a];
+      return drmsharePairCode(drmsharePair(pi[a].cudaDev, pi[b].cudaDev));  // both in this process
+    };
+    comm->drmshareReadMode = drmshareMachineMode(comm, ranks, at);
+    if (comm->drmshareReadMode != 2)
+      for (int q : peers) if (comm->drmsharePairs[q] == 2) comm->drmsharePairs[q] = 1;
+  }
   INFO(NCCL_INIT, "DRMShare: pair check across processes on rank %d: %d of %zu pairs usable, %.2f s", me, nOk,
        peers.size(), (clockNano() - t0) / 1e9);
   return ncclSuccess;
+}
+
+// Read or write for this communicator's DRMShare connections (drmshareMachineMode: 2 read mode, 1 write mode). With a
+// GPU of this host driven by another process, ncclDrmshareInitPairs decided at init; otherwise it is decided here at
+// the first connection, from the in-process pair check of every two of this host's GPUs in the communicator.
+static int drmshareReadMode(struct ncclComm* comm) {
+  if (comm->drmshareReadMode) return comm->drmshareReadMode;
+  struct ncclPeerInfo* pi = comm->peerInfo;
+  const int me = comm->rank;
+  std::vector<int> ranks;
+  for (int q = 0; q < comm->nRanks; q++) {
+    if (!pi[q].drmshare || !drmshareSameProcess(&pi[q], &pi[me])) continue;
+    bool dup = false;
+    for (int r : ranks) dup |= pi[r].busId == pi[q].busId;
+    if (!dup) ranks.push_back(q);
+  }
+  comm->drmshareReadMode = drmshareMachineMode(comm, ranks, [&](int a, int b) {
+    return drmsharePairCode(drmsharePair(pi[a].cudaDev, pi[b].cudaDev));
+  });
+  return comm->drmshareReadMode;
+}
+
+// The automatic choice (NCCL_DRMSHARE_AUTO_PULL) for the connection from peerInfo's GPU to this one: does this
+// receiver pull?
+static bool drmshareAutoPull(struct ncclComm* comm, struct ncclPeerInfo* myInfo, struct ncclPeerInfo* peerInfo) {
+  int s = drmshareAutoPullSetting();
+  if (s == 0) return false;
+  bool faster = drmshareSameProcess(myInfo, peerInfo)
+                    ? drmsharePair(myInfo->cudaDev, peerInfo->cudaDev).pull
+                    : (comm->drmsharePairs && comm->drmsharePairs[peerInfo->rank] == 2);
+  return faster && (s == 2 || drmshareReadMode(comm) == 2);
 }
 
 // ------------------------------------------------------------ transport functions
@@ -1676,9 +1796,7 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
   res->xproc = drmshareSameProcess(myInfo, peerInfo) ? 0 : 1;
   int order = drmshareOrderFor(myInfo, peerInfo);
   bool noRead = drmshareNoRead(myInfo->cudaDev);
-  bool autoPull = drmshareSameProcess(myInfo, peerInfo)
-                      ? drmsharePair(myInfo->cudaDev, peerInfo->cudaDev).pull
-                      : (comm->drmsharePairs && comm->drmsharePairs[peerInfo->rank] == 2);
+  bool autoPull = drmshareAutoPull(comm, myInfo, peerInfo);
   res->mode = (order == DRMSHARE_ORDER_READBACK && (noRead || autoPull)) ? DRMSHARE_PULL : DRMSHARE_PUSH;
   b->gpu = drmshareGpu(myInfo->cudaDev);
   if (b->gpu == nullptr) return ncclSystemError;
@@ -1714,7 +1832,8 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
     NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_DRMSHARE, 0, myInfo->rank, &recv->proxyConn));
     INFO(NCCL_INIT, "DRMShare: CUDA device %d pulls from rank %d (%s)", myInfo->cudaDev, peerInfo->rank,
          noRead ? "NCCL_DRMSHARE_NOREAD: its memory is never read across"
-                : "read mode: reading across measured faster than writing");
+                : drmshareAutoPullSetting() == 2 ? "read mode: reading across measured faster than writing"
+                                                 : "read mode: reading across measured faster on every pair of this host");
   }
   return ncclSuccess;
 }
