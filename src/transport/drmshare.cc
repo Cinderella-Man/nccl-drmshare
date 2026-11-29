@@ -1759,7 +1759,10 @@ static ncclResult_t drmshareCanConnect(int* ret, struct ncclComm* comm, struct n
 // calls the GPU's own stores into the other card beat a copy engine's start (tens of µs). NCCL's P2P transport writes
 // into the other card over PCIe (it reads only over NVLink); DRMShare in read mode lets each card fetch its data, which
 // the pair check timed at least 15 % faster than writing across (NCCL_DRMSHARE_AUTO_PULL). Two RTX 3090s on CPU lanes
-// of an X570 (2026-11-29): large all-reduces 10.97 GB/s in read mode against 8.9 over P2P; write mode only matched P2P.
+// of an X570 (2026-11-29): large all-reduces 10.99 GB/s in read mode against 8.87 over P2P, vLLM prompts +7 %, training
+// +4 %, decode level; write mode only matched P2P. Stock NCCL's own P2P read (NCCL_P2P_READ_ENABLE=1) gets as far on
+// that pair (10.54 GB/s; the same in vLLM and training) but is 43 % slower than P2P's writes through the X570's
+// chipset; here the pair check decides per pair.
 //   auto (the default): DRMShare first only where the automatic choice reads (drmshareAutoPull: the pair reads
 //         faster and the host is in read mode); P2P first everywhere else;
 //   0: P2P first everywhere (DRMShare only where P2P is refused, as before);
