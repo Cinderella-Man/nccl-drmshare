@@ -161,6 +161,17 @@ DrmshareGpu* drmshareGpu(int dev) {
         g->lanes[1].qf = cf;
         g->lanes[1].lock = &g->locks[1];
       }
+      // NCCL_DRMSHARE_PUSH_QUEUE=compute: the push lane on a compute queue instead of the copy engines' family, the pull
+      // lane on the copy engines (queue item 32: does the V100's slowdown under DDP belong to its copy engines?)
+      const char* pushq = getenv("NCCL_DRMSHARE_PUSH_QUEUE");
+      bool pushCompute = pushq && strcmp(pushq, "compute") == 0 && cf != UINT32_MAX && tf != UINT32_MAX && !pullCompute && !oneQueue;
+      if (pushCompute) {
+        g->lanes[0].qf = cf;
+        g->lanes[0].index = 0;
+        g->lanes[1].qf = tf;
+        g->lanes[1].index = 0;
+        g->lanes[1].lock = &g->locks[1];
+      }
       float prio[2] = {1, 1};
       VkDeviceQueueCreateInfo qci[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
       uint32_t nqci = 1;
@@ -173,17 +184,45 @@ DrmshareGpu* drmshareGpu(int dev) {
         qci[1].pQueuePriorities = prio;
         nqci = 2;
       }
-      const char* ext[3] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_queue_family_foreign"};
+      if (pushCompute) {
+        qci[1].queueFamilyIndex = cf;
+        qci[1].queueCount = 1;
+        qci[1].pQueuePriorities = prio;
+        nqci = 2;
+      }
       uint32_t ne = 0;
       vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
       std::vector<VkExtensionProperties> eps(ne);
       vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, eps.data());
-      bool hasFd = false, hasDmaBuf = false;
+      bool hasFd = false, hasDmaBuf = false, hasPrio = false;
       for (auto& e : eps) {
         if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) g->foreign = true;
         if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) hasFd = true;
         if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) hasDmaBuf = true;
+        if (strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) hasPrio = true;
       }
+      // NCCL_DRMSHARE_QUEUE_PRIORITY=low|medium|high|realtime: the copy queues' global priority (VK_EXT_global_priority),
+      // which ranks this Vulkan context against the GPU's other contexts, the process's CUDA context among them. On a
+      // Tesla V100, CUDA work queued behind a wait on another stream (PyTorch DDP) slows the copies at the default
+      // (queue item 32). A driver may refuse high or realtime to an unprivileged process: then the default, with a note.
+      VkQueueGlobalPriorityEXT gprio = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT;
+      const char* gprioName = nullptr;
+      if (const char* qp = getenv("NCCL_DRMSHARE_QUEUE_PRIORITY")) {
+        if (strcmp(qp, "low") == 0) gprio = VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT, gprioName = "low";
+        else if (strcmp(qp, "medium") == 0) gprio = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT, gprioName = "medium";
+        else if (strcmp(qp, "high") == 0) gprio = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT, gprioName = "high";
+        else if (strcmp(qp, "realtime") == 0) gprio = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT, gprioName = "realtime";
+        else if (qp[0]) WARN("DRMShare: NCCL_DRMSHARE_QUEUE_PRIORITY=%s unknown (low, medium, high, realtime): default", qp);
+      }
+      const char* prioNote = "";
+      if (gprioName && !hasPrio) prioNote = ", queue priority not offered (no VK_EXT_global_priority)", gprioName = nullptr;
+      VkDeviceQueueGlobalPriorityCreateInfoEXT gpci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT};
+      gpci.globalPriority = gprio;
+      if (gprioName) qci[0].pNext = qci[1].pNext = &gpci;
+      const char* ext[4] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME};
+      uint32_t next = 2;
+      if (g->foreign) ext[next++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+      if (gprioName) ext[next++] = VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
       if (!hasDmaBuf || !hasFd) {
         // NVIDIA's Vulkan offers dma-bufs only to a process that can open the GPU's DRM render node
         why = !hasDmaBuf ? "its Vulkan device offers no VK_EXT_external_memory_dma_buf: this process cannot open the GPU's "
@@ -197,9 +236,18 @@ DrmshareGpu* drmshareGpu(int dev) {
       VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
       dci.queueCreateInfoCount = nqci;
       dci.pQueueCreateInfos = qci;
-      dci.enabledExtensionCount = g->foreign ? 3 : 2;
+      dci.enabledExtensionCount = next;
       dci.ppEnabledExtensionNames = ext;
       VkResult cr = tf == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkCreateDevice(pd, &dci, nullptr, &g->dev);
+      if (cr == VK_ERROR_NOT_PERMITTED_EXT && gprioName) {
+        static char nb[96];
+        snprintf(nb, sizeof nb, ", queue priority %s not permitted to this process: default", gprioName);
+        prioNote = nb;
+        gprioName = nullptr;
+        qci[0].pNext = qci[1].pNext = nullptr;
+        dci.enabledExtensionCount = --next;
+        cr = vkCreateDevice(pd, &dci, nullptr, &g->dev);
+      }
       if (cr != VK_SUCCESS) {
         static char buf[96];
         snprintf(buf, sizeof buf, "creating its Vulkan device failed (VkResult %d)", (int)cr);
@@ -211,9 +259,10 @@ DrmshareGpu* drmshareGpu(int dev) {
       for (auto& l : g->lanes) vkGetDeviceQueue(g->dev, l.qf, l.index, &l.q);
       g->getFd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(g->dev, "vkGetMemoryFdKHR");
       g->getFdProps = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(g->dev, "vkGetMemoryFdPropertiesKHR");
-      INFO(NCCL_INIT, "DRMShare: CUDA device %d = Vulkan %s, copy queues: push family %u #%u, pull family %u #%u%s%s", dev,
-           p2.properties.deviceName, g->lanes[0].qf, g->lanes[0].index, g->lanes[1].qf, g->lanes[1].index,
-           g->lanes[1].lock == g->lanes[0].lock ? " (one queue)" : "", g->foreign ? ", foreign queue family" : "");
+      INFO(NCCL_INIT, "DRMShare: CUDA device %d = Vulkan %s, copy queues: push family %u #%u, pull family %u #%u%s%s%s%s%s",
+           dev, p2.properties.deviceName, g->lanes[0].qf, g->lanes[0].index, g->lanes[1].qf, g->lanes[1].index,
+           g->lanes[1].lock == g->lanes[0].lock ? " (one queue)" : "", g->foreign ? ", foreign queue family" : "",
+           gprioName ? ", queue priority " : "", gprioName ? gprioName : "", prioNote);
       break;
     }
   }
