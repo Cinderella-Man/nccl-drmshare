@@ -1043,7 +1043,9 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
   // buffers: an illegal memory access), so the size changes only when every rank asks for the same one (all-gathered
   // peer info, ncclPeerInfo::drmshareBuffSize); otherwise every rank keeps NCCL's.
   if (envs[NCCL_PROTO_SIMPLE] == -2 && comm->peerInfo) {
-    bool small = comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0;
+    // the small lane's companion keeps NCCL's size, unless it shares its parent's resources (splitShare: the same proxy)
+    bool small = comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0 &&
+                 !(comm->sharedRes && comm->sharedRes->owner != comm);
     int64_t v = comm->peerInfo[0].drmshareBuffSize;
     for (int r = 1; r < comm->nRanks && v > 0; r++)
       if (comm->peerInfo[r].drmshareBuffSize != v) v = 0;
@@ -1241,6 +1243,23 @@ cleanup:
   free(groupToLocal);
   free(cumulativeNetRecvCounts);
   return ret;
+}
+
+// DRMShare fork (NCCL_DRMSHARE_SPLIT_BYTES): the transports a communicator may use. The small lane's companion
+// ("drmshare-small"): P2P and SHM. The large lane: P2P, DRMShare, then SHM for the pairs DRMShare refuses
+// (NCCL_DRMSHARE_TRANSPORT=1) or the network (a net plugin, without it). Decided from every rank's setting
+// (all-gathered peer info) so that both ends of a connection try the same transports; mixed: NCCL's own transports.
+// Set during init, before any connection (without NCCL_RUNTIME_CONNECT the rings connect inside init), and again by
+// ncclDrmshareFinish.
+static int drmshareLaneMask(struct ncclComm* comm, int* withDrmOut) {
+  int withDrm = 0, n = comm->nRanks;
+  for (int r = 0; r < n; r++) withDrm += comm->peerInfo[r].drmshare ? 1 : 0;
+  if (withDrmOut) *withDrmOut = withDrm;
+  if (comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0)
+    return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);
+  if (withDrm == n) return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM);
+  if (withDrm == 0) return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE);
+  return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_DRMSHARE);
 }
 
 static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* parent,
@@ -1873,6 +1892,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclCalloc(&comm->gproxyConn, comm->nRanks), ret, fail);
   // DRMShare fork: the pair check for GPUs driven by other processes (collective; proxy calls work from here on)
   NCCLCHECKGOTO(ncclDrmshareInitPairs(comm), ret, fail);
+  // DRMShare fork: the two lanes' transports before any connection (the rings connect below without runtime connect)
+  if (ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") != NULL) comm->drmshareTransportMask = drmshareLaneMask(comm, NULL);
 
   if (ncclParamRasDiagnostics() && comm->rank == 0) ncclRunRasDiagnostics(comm);
   if (ncclParamDiagnostics()) ncclRunDiagnostics(comm);
@@ -3023,20 +3044,30 @@ ncclResult_t ncclDrmshareFinish() {
     }
   }
   std::vector<ncclComm_t> small(comms.size(), nullptr);
+  // The companion must have its own connections: a child that shares its parent's resources (the parent's splitShare)
+  // also shares its connections, and whichever lane connects a pair first would decide the transport for both (seen:
+  // everything through SHM, or the small lane on DRM). ncclCommInitChildComm takes the sharing from the parent's
+  // config, so it is switched off for these splits and put back afterwards.
+  std::vector<int> savedShare(comms.size());
+  for (size_t i = 0; i < comms.size(); i++) {
+    savedShare[i] = comms[i]->config.splitShare;
+    comms[i]->config.splitShare = 0;
+  }
   drmshareInternal = 1;
   ncclResult_t r = ncclGroupStartInternal();
   for (size_t i = 0; r == ncclSuccess && i < comms.size(); i++) {
-    // the parent's settings, named so that init keeps NCCL's buffer sizes for it (ncclComputeBuffSizes); not when the
-    // parent shares its resources (splitShare): the companion then runs on the parent's proxy and its buffer sizes
+    // the parent's settings, named so that init gives it the small lane's transports and NCCL's buffer sizes
     ncclConfig_t cfg = comms[i]->config, init = NCCL_CONFIG_INITIALIZER;
     cfg.size = init.size;  // the stored config lacks what ncclParseCommConfig checks
     cfg.magic = init.magic;
     cfg.version = init.version;
-    if (!comms[i]->config.splitShare) cfg.commName = "drmshare-small";
+    cfg.commName = "drmshare-small";
+    cfg.splitShare = 0;
     r = ncclCommSplit(comms[i], 0, comms[i]->rank, &small[i], &cfg);
   }
   ncclResult_t r2 = ncclGroupEndInternal();
   drmshareInternal = 0;
+  for (size_t i = 0; i < comms.size(); i++) comms[i]->config.splitShare = savedShare[i];
   if (r == ncclSuccess) r = r2;
   if (r != ncclSuccess) {
     WARN("NCCL_DRMSHARE_SPLIT_BYTES: splitting the companion communicators failed (%d)", (int)r);
@@ -3049,18 +3080,11 @@ ncclResult_t ncclDrmshareFinish() {
     // ranks with it would otherwise look for the network while its peers take SHM ("No transport found"). Mixed: the
     // large lane uses NCCL's own transports on every rank.
     int withDrm = 0, n = comms[i]->nRanks;
-    for (int r = 0; r < n; r++) withDrm += comms[i]->peerInfo[r].drmshare ? 1 : 0;
-    int mask;
-    if (withDrm == n) mask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM);
-    else if (withDrm == 0) mask = ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE);
-    else {
-      mask = ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_DRMSHARE);
-      if (comms[i]->rank == 0)
-        WARN("NCCL_DRMSHARE_TRANSPORT is set on %d of %d ranks: the large lane uses NCCL's own transports (set it on every "
-             "rank)", withDrm, n);
-    }
-    comms[i]->drmshareTransportMask = mask;
-    small[i]->drmshareTransportMask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);
+    comms[i]->drmshareTransportMask = drmshareLaneMask(comms[i], &withDrm);
+    if (withDrm != 0 && withDrm != n && comms[i]->rank == 0)
+      WARN("NCCL_DRMSHARE_TRANSPORT is set on %d of %d ranks: the large lane uses NCCL's own transports (set it on every "
+           "rank)", withDrm, n);
+    small[i]->drmshareTransportMask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);  // also set at its init when named
     comms[i]->drmshareSmall = small[i];
     comms[i]->drmshareSplitBytes = split;
     // The network lane carries NCCL's Simple protocol only: LL and LL128 rely on flags written together with the data,
