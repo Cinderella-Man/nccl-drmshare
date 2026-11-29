@@ -127,9 +127,17 @@ const char* ncclProtoToString(int proto) {
   }
 }
 
+// DRMShare fork (NCCL_DRMSHARE_SPLIT_BYTES): collectives that move fewer bytes than the cut go to the companion
+// communicator (shared memory, LL), the others stay on this one (the DRMShare transport, Simple). Every rank computes
+// the same byte count for a given call, so both ends of every connection pick the same communicator.
+static inline ncclComm_t drmshareLane(ncclComm_t comm, size_t bytes) {
+  return (comm && comm->drmshareSmall && bytes < comm->drmshareSplitBytes) ? comm->drmshareSmall : comm;
+}
+
 static inline ncclResult_t ncclAllGatherConfigImpl(const void* sendbuff, void* recvbuff, size_t sendcount,
                                                    ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream,
                                                    const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, comm ? sendcount * ncclTypeSize(datatype) * comm->nRanks : 0);  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncAllGather, "AllGather",
                           sendbuff, recvbuff, sendcount, datatype, ncclSum, 0, comm, stream, /* Args */
@@ -162,6 +170,7 @@ ncclResult_t ncclAllGatherConfig(const void* sendbuff, void* recvbuff, size_t se
 static inline ncclResult_t ncclAlltoAllConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                   ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream,
                                                   const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, comm ? count * ncclTypeSize(datatype) * comm->nRanks : 0);  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncAlltoAll, "AlltoAll",
                           sendbuff, recvbuff, count, datatype, ncclSum, 0, comm, stream, /* Args */
@@ -193,7 +202,7 @@ static inline ncclResult_t ncclAllReduceConfigImpl(const void* sendbuff, void* r
                                                    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
                                                    cudaStream_t stream, const ncclCollConfig_t* config) {
   // DRMShare fork: small all-reduces through the companion communicator (shared memory), large ones through this one
-  if (comm && comm->drmshareSmall && count * ncclTypeSize(datatype) < comm->drmshareSplitBytes) comm = comm->drmshareSmall;
+  comm = drmshareLane(comm, count * ncclTypeSize(datatype));
   // clang-format off
   struct ncclInfo info = {ncclFuncAllReduce, "AllReduce",
                           sendbuff, recvbuff, count, datatype, op, 0, comm, stream, /* Args */
@@ -224,6 +233,7 @@ ncclResult_t ncclAllReduceConfig(const void* sendbuff, void* recvbuff, size_t co
 static inline ncclResult_t ncclBroadcastConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                    ncclDataType_t datatype, int root, ncclComm_t comm,
                                                    cudaStream_t stream, const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, count * ncclTypeSize(datatype));  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncBroadcast, "Broadcast",
                           sendbuff, recvbuff, count, datatype, ncclSum, root, comm, stream, /* Args */
@@ -261,6 +271,7 @@ ncclResult_t ncclBcast(void* buff, size_t count, ncclDataType_t datatype, int ro
 static inline ncclResult_t ncclGatherConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                 ncclDataType_t datatype, int root, ncclComm_t comm, cudaStream_t stream,
                                                 const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, comm ? count * ncclTypeSize(datatype) * comm->nRanks : 0);  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncGather, "Gather",
                           sendbuff, recvbuff, count, datatype, ncclSum, root, comm, stream, /* Args */
@@ -291,6 +302,7 @@ ncclResult_t ncclGatherConfig(const void* sendbuff, void* recvbuff, size_t count
 static inline ncclResult_t ncclReduceConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                 ncclDataType_t datatype, ncclRedOp_t op, int root, ncclComm_t comm,
                                                 cudaStream_t stream, const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, count * ncclTypeSize(datatype));  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncReduce, "Reduce",
                           sendbuff, recvbuff, count, datatype, op, root, comm, stream, /* Args */
@@ -322,6 +334,7 @@ ncclResult_t ncclReduceConfig(const void* sendbuff, void* recvbuff, size_t count
 static inline ncclResult_t ncclReduceScatterConfigImpl(const void* sendbuff, void* recvbuff, size_t recvcount,
                                                        ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
                                                        cudaStream_t stream, const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, comm ? recvcount * ncclTypeSize(datatype) * comm->nRanks : 0);  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncReduceScatter, "ReduceScatter",
                           sendbuff, recvbuff, recvcount, datatype, op, 0, comm, stream, /* Args */
@@ -353,6 +366,7 @@ ncclResult_t ncclReduceScatterConfig(const void* sendbuff, void* recvbuff, size_
 static inline ncclResult_t ncclScatterConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                  ncclDataType_t datatype, int root, ncclComm_t comm,
                                                  cudaStream_t stream, const ncclCollConfig_t* config) {
+  comm = drmshareLane(comm, comm ? count * ncclTypeSize(datatype) * comm->nRanks : 0);  // DRMShare fork: the small lane below the cut
   // clang-format off
   struct ncclInfo info = {ncclFuncScatter, "Scatter",
                           sendbuff, recvbuff, count, datatype, ncclSum, root, comm, stream, /* Args */
@@ -384,6 +398,7 @@ NCCL_API(ncclResult_t, ncclSend, const void* sendbuff, size_t count, ncclDataTyp
          cudaStream_t stream);
 ncclResult_t ncclSend(const void* sendbuff, size_t count, ncclDataType_t datatype, int peer, ncclComm_t comm,
                       cudaStream_t stream) {
+  comm = drmshareLane(comm, count * ncclTypeSize(datatype));  // DRMShare fork (the matching receive picks the same)
   NVTX3_FUNC_WITH_PARAMS(Send, NcclNvtxParamsSendRecv,
                          NVTX3_PAYLOAD(comm ? comm->commHash : 0, count * ncclTypeSize(datatype), peer));
 
@@ -406,6 +421,7 @@ NCCL_API(ncclResult_t, ncclRecv, void* recvbuff, size_t count, ncclDataType_t da
          cudaStream_t stream);
 ncclResult_t ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype, int peer, ncclComm_t comm,
                       cudaStream_t stream) {
+  comm = drmshareLane(comm, count * ncclTypeSize(datatype));  // DRMShare fork (the matching send picks the same)
   NVTX3_FUNC_WITH_PARAMS(Recv, NcclNvtxParamsSendRecv,
                          NVTX3_PAYLOAD(comm ? comm->commHash : 0, count * ncclTypeSize(datatype), peer));
 
