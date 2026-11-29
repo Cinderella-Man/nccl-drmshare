@@ -51,10 +51,25 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   // before SHM, so SHM takes only the pairs DRMShare refuses (its pair check: two cards that cannot reach each other).
   static const int drmshareFirst[NTRANSPORTS] = {TRANSPORT_P2P, TRANSPORT_DRMSHARE, TRANSPORT_SHM, TRANSPORT_NET,
                                                  TRANSPORT_COLLNET};
+  // DRMShare fork (NCCL_DRMSHARE_OVER_P2P, transport/drmshare.cc): DRMShare before CUDA P2P on the pairs where its
+  // read mode moves large messages faster than P2P's writes; the small lane's companion keeps P2P.
+  static const int drmshareOverP2p[NTRANSPORTS] = {TRANSPORT_DRMSHARE, TRANSPORT_P2P, TRANSPORT_SHM, TRANSPORT_NET,
+                                                   TRANSPORT_COLLNET};
   bool drmshareFirstOrder = comm->drmshareTransportMask & (1 << TRANSPORT_DRMSHARE);
   bool shmChannel = drmshareFirstOrder && drmshareShmChannel(channelId);  // NCCL_DRMSHARE_CHANNEL_MIX
+  const int* order = drmshareFirstOrder ? drmshareFirst : nullptr;
+  if (drmshareFirstOrder && !shmChannel && ncclDrmshareBeforeP2p(comm, myInfo, peerInfo)) {
+    order = drmshareOverP2p;
+    if (channelId == 0 && connIndex == 0 && type == 1) {  // once per pair and direction
+      int p2p = 0;
+      NCCLCHECK(ncclTransports[TRANSPORT_P2P]->canConnect(&p2p, comm, graph, myInfo, peerInfo));
+      if (p2p)
+        INFO(NCCL_INIT, "DRMShare: rank %d -> rank %d: CUDA P2P works too; the large lane tries DRMShare first "
+             "(NCCL_DRMSHARE_OVER_P2P=%s), the small lane takes P2P", myInfo->rank, peerInfo->rank, drmshareOverP2pName());
+    }
+  }
   for (int i = 0; i < NTRANSPORTS; i++) {
-    int t = drmshareFirstOrder ? drmshareFirst[i] : i;
+    int t = order ? order[i] : i;
     struct ncclTransport* transport = ncclTransports[t];
     struct ncclTransportComm* transportComm = type == 1 ? &transport->send : &transport->recv;
     int ret = 0;

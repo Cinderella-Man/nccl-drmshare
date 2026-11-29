@@ -927,6 +927,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
 #endif
   info->busId = comm->busId;
   info->drmshare = ncclParamDrmshareTransport() ? 1 : 0;  // DRMShare fork: who may take part in the pair check
+  info->drmshareOverP2p = drmshareOverP2pSetting();  // DRMShare fork: both ends of a pair must agree (transport.cc)
   {  // DRMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
     const char* bs = ncclGetEnv("NCCL_DRMSHARE_BUFFSIZE");
     long long v = bs ? strtoll(bs, NULL, 0) : (16LL << 20);

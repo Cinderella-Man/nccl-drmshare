@@ -1634,6 +1634,53 @@ static ncclResult_t drmshareCanConnect(int* ret, struct ncclComm* comm, struct n
   return ncclSuccess;
 }
 
+// Where CUDA P2P works too (the P2P guide's patched driver with DRMShare's nvidia-drm), whether the large lane tries
+// DRMShare before P2P between two GPUs (NCCL_DRMSHARE_OVER_P2P). The small lane's companion always takes P2P: for small
+// calls the GPU's own stores into the other card beat a copy engine's start (tens of µs). NCCL's P2P transport writes
+// into the other card over PCIe (it reads only over NVLink); DRMShare in read mode lets each card fetch its data, which
+// the pair check timed at least 15 % faster than writing across (NCCL_DRMSHARE_AUTO_PULL). Two RTX 3090s on CPU lanes
+// of an X570 (2026-11-29): large all-reduces 10.97 GB/s in read mode against 8.9 over P2P; write mode only matched P2P.
+//   auto (the default): DRMShare first only where the pair check chose read mode; P2P first everywhere else;
+//   0: P2P first everywhere (DRMShare only where P2P is refused, as before);
+//   1: DRMShare first on every pair its check passes, read or write mode (for measuring).
+// Both ends of a connection must get the same answer, or one end sets up P2P and the other DRMShare (the connect fails
+// on the magic number): the in-process pair check and the collective one across processes give both ends one answer,
+// and two ranks whose settings differ (ncclPeerInfo::drmshareOverP2p) keep P2P first between them.
+int drmshareOverP2pSetting() {
+  static int v = -2;
+  if (v == -2) {
+    const char* e = getenv("NCCL_DRMSHARE_OVER_P2P");
+    v = (e == nullptr || e[0] == 0 || strcasecmp(e, "auto") == 0) ? -1 : (atoi(e) != 0 ? 1 : 0);
+  }
+  return v;
+}
+const char* drmshareOverP2pName() {
+  int s = drmshareOverP2pSetting();
+  return s < 0 ? "auto" : s ? "1" : "0";
+}
+bool ncclDrmshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2) {
+  if (ncclParamDrmshareTransport() == 0) return false;
+  if (info1->hostHash != info2->hostHash || info1->busId == info2->busId) return false;
+  int s = info1->drmshareOverP2p;
+  if (info2->drmshareOverP2p != s) {
+    static bool warned = false;  // once per process
+    if (!warned) {
+      warned = true;
+      WARN("DRMShare: NCCL_DRMSHARE_OVER_P2P differs between rank %d and rank %d: CUDA P2P first between them (set it "
+           "the same on every rank)", info1->rank, info2->rank);
+    }
+    return false;
+  }
+  if (s == 0) return false;
+  if (s == 1) return true;  // canConnect still refuses a pair whose check failed: P2P (then SHM) takes it
+  if (drmshareSameProcess(info1, info2)) {
+    if (info1->cudaDev == info2->cudaDev) return false;
+    DrmsharePair p = drmsharePair(info1->cudaDev, info2->cudaDev);  // the pair check (once per pair)
+    return p.ok && p.pull;
+  }
+  return comm->drmsharePairs && info1->rank == comm->rank && comm->drmsharePairs[info2->rank] == 2;
+}
+
 // Sender: its proxy allocates the local buffer and the pinned control memory; the peer gets the shared head/tail, the
 // posted-steps memory and (for pulling) the send buffer as a dma-buf.
 static ncclResult_t drmshareSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclPeerInfo* myInfo,
