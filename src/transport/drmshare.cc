@@ -38,6 +38,32 @@
 
 #include <vulkan/vulkan.h>
 #include <unistd.h>
+#include <atomic>
+#include <cstdarg>
+
+// The pairs that do not get DRMShare are said with WARN, which NCCL prints only when NCCL_DEBUG asks for it. A program
+// that leaves NCCL_DEBUG unset (it has to when NCCL's lines would land in its own standard output, as in an engine that
+// speaks a protocol there) never learned that the transport it asked for was not in use: a service user without the
+// render group ran through host memory without a word. So the first such line of a process is also written to standard
+// error, once, when the WARN itself was not printed.
+static std::atomic<bool> drmshareFallbackSaid{false};
+static void drmshareFallbackNote(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void drmshareFallbackNote(const char* fmt, ...) {
+  if (ncclDebugShouldLog(NCCL_LOG_WARN, NCCL_ALL, ncclDebugMask)) return;  // the WARN line said it
+  if (drmshareFallbackSaid.exchange(true)) return;
+  char text[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(text, sizeof text, fmt, ap);
+  va_end(ap);
+  const char* t = strncmp(text, "DRMShare: ", 10) == 0 ? text + 10 : text;
+  fprintf(stderr, "NCCL DRMShare: %s (the first pair without DRMShare in this process; NCCL_DEBUG=WARN shows each)\n", t);
+}
+#define DRMSHARE_FALLBACK(...)            \
+  do {                                    \
+    WARN(__VA_ARGS__);                    \
+    drmshareFallbackNote(__VA_ARGS__);    \
+  } while (0)
 #include <cctype>
 #include <algorithm>
 #include <climits>
@@ -218,7 +244,7 @@ DrmshareGpu* drmshareGpu(int dev) {
       break;
     }
   }
-  if (g == nullptr) WARN("DRMShare: no Vulkan device for CUDA device %d: %s. Its pairs go through host memory", dev, why);
+  if (g == nullptr) DRMSHARE_FALLBACK("DRMShare: no Vulkan device for CUDA device %d: %s. Its pairs go through host memory", dev, why);
   g_gpus[dev] = g;
   return g;
 }
@@ -821,7 +847,7 @@ DrmsharePair drmsharePair(int devA, int devB) {
   DrmshareGpu* ga = drmshareGpu(a);
   DrmshareGpu* gb = drmshareGpu(b);
   if (ga == nullptr || gb == nullptr) {
-    WARN("DRMShare: CUDA devices %d (%s) and %d (%s): no Vulkan device for one of them; this pair goes through host "
+    DRMSHARE_FALLBACK("DRMShare: CUDA devices %d (%s) and %d (%s): no Vulkan device for one of them; this pair goes through host "
          "memory", a, busA, b, busB);
     return p;
   }
@@ -832,7 +858,7 @@ DrmsharePair drmsharePair(int devA, int devB) {
   const char* tr = getenv("NCCL_DRMSHARE_TEST_REFUSE");
   int ra = -1, rb = -1;
   if (tr && sscanf(tr, "%d,%d", &ra, &rb) == 2 && ((ra == a && rb == b) || (ra == b && rb == a))) {
-    WARN("DRMShare: CUDA devices %d (%s) and %d (%s): refused by NCCL_DRMSHARE_TEST_REFUSE; this pair goes through "
+    DRMSHARE_FALLBACK("DRMShare: CUDA devices %d (%s) and %d (%s): refused by NCCL_DRMSHARE_TEST_REFUSE; this pair goes through "
          "host memory instead", a, busA, b, busB);
     return p;
   }
@@ -848,7 +874,7 @@ DrmsharePair drmsharePair(int devA, int devB) {
     }
     if (!why.empty()) {
       bool lost = why.find("did not land") != std::string::npos || why.find("reading them back") != std::string::npos;
-      WARN("DRMShare: CUDA device %d (%s) -> %d (%s): %s. This pair goes through host memory instead%s", from,
+      DRMSHARE_FALLBACK("DRMShare: CUDA device %d (%s) -> %d (%s): %s. This pair goes through host memory instead%s", from,
            from == a ? busA : busB, to, to == a ? busA : busB, why.c_str(),
            lost ? " (two cards behind one chipset cannot reach each other)" : "");
       return p;
@@ -1616,7 +1642,7 @@ ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm) {
                  : !theyWrote[q] ? "the other process could not write into this GPU (see its warning)"
                                  : "this GPU's writes did not land in the other one (see its warning)";
       bool lost = why[q].find("did not land") != std::string::npos || why[q].find("reading back") != std::string::npos;
-      WARN("DRMShare: rank %d (%s) and rank %d (%s), another process: %s. This pair goes through host memory instead%s",
+      DRMSHARE_FALLBACK("DRMShare: rank %d (%s) and rank %d (%s), another process: %s. This pair goes through host memory instead%s",
            me, myBus, q, qBus, why[q].c_str(), lost ? " (two cards behind one chipset cannot reach each other)" : "");
     }
   }
