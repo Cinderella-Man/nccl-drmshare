@@ -82,6 +82,38 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   }
 }
 
+// VRAMShare fork (NCCL_VRAMSHARE_ONE_MSG, ncclKernelComm::vramshareOneMsg): the ring all-reduce for two ranks in one
+// message. runRing on two ranks sends one half, waits for the peer's half, reduces it and sends the result back, then
+// waits for the peer's result: two cross-GPU messages one after the other, in three primitive calls. Here each chunk
+// is one LL step (32 KiB by default): each rank sends its input and reduces what arrives from the peer into the
+// output, two primitive calls per chunk. The host counts one step per loop for this case (calcCollChunking in
+// enqueue/enqueue.cc), so a proxy, if a connection has one, sees the same steps as the kernel.
+// In place is safe: send and recvReduceCopy give every thread the same elements, and a thread reads its input before
+// it writes the output. Both ranks compute op(peer, own) from the same two values (sum, prod, min, max and PreMulSum
+// are commutative), so the results are bit-identical on both ranks, as with the ring.
+template <typename T, typename RedOp, typename Proto>
+__device__ __forceinline__ void runRingTwoRanksOneMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
+  ncclRing* ring = &ncclShmem.channel.ring;
+  ssize_t gridOffset;
+  ssize_t channelCount;
+  ssize_t chunkCount;
+  ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr, &gridOffset, &channelCount,
+                  &chunkCount);
+  // coverity[callee_ptr_arith:FALSE]
+  Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0> prims(tid, nthreads, &ring->prev, &ring->next, work->sendbuff,
+                                                           work->recvbuff, work->redOpArg, 0, 0, 0, work);
+  // Pipelined: chunk k+1 goes out before chunk k is reduced, so a channel with several steps still waits for one
+  // message. A chunk's input is always sent before its output is written.
+  if (channelCount <= 0) return;
+  prims.send(gridOffset, (int)min(chunkCount, channelCount));
+  for (ssize_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
+    ssize_t next = elemOffset + chunkCount;
+    if (next < channelCount) prims.send(gridOffset + next, (int)min(chunkCount, channelCount - next));
+    prims.recvReduceCopy(gridOffset + elemOffset, gridOffset + elemOffset, (int)min(chunkCount, channelCount - elemOffset),
+                         /*postOp=*/true);
+  }
+}
+
 template <typename T, typename RedOp, typename Proto>
 __device__ __forceinline__ void runTreeUpDown(int tid, int nthreads, struct ncclDevWorkColl* work) {
   ncclTree* tree = &ncclShmem.channel.tree;
@@ -762,6 +794,17 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_COLLNET_CHAIN, NCCL_PR
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_LL> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
+    // VRAMShare fork: both ranks agree on the limit (init.cc), and the host counted the steps by the same bytes per
+    // channel (calcCollChunking in enqueue/enqueue.cc, called per channel part with the part's bytes).
+    if (ncclShmem.comm.nRanks == 2 && ncclShmem.comm.vramshareOneMsg > 0) {
+      ssize_t gridOffset, channelCount, chunkCount;
+      ncclCollCbdPart(work, ncclShmem.channelId, ProtoLL::Id, sizeof(T), (ssize_t*)nullptr, &gridOffset,
+                      &channelCount, &chunkCount);
+      if (channelCount * (ssize_t)sizeof(T) <= (ssize_t)ncclShmem.comm.vramshareOneMsg) {
+        runRingTwoRanksOneMsg<T, RedOp, ProtoLL>(tid, nthreads, work);
+        return;
+      }
+    }
     runRing<T, RedOp, ProtoLL>(tid, nthreads, work);
   }
 };

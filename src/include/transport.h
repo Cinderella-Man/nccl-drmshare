@@ -40,6 +40,8 @@ bool ncclVramshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, s
 int vramshareOverP2pSetting();
 const char* vramshareOverP2pName();
 int vramshareDirectSetting();  // VRAMShare fork: NCCL_VRAMSHARE_DIRECT (CUDA stores into VRAMShare-imported memory)
+int vramshareOneMsgSetting();  // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG: bytes per channel up to which a two-rank
+                               // all-reduce goes in one message (0: off)
 bool ncclVramshareIsSmallLane(const struct ncclComm* comm);  // VRAMShare fork: the NCCL_VRAMSHARE_SPLIT_BYTES companion
 bool ncclVramshareCommDirect(const struct ncclComm* comm);   // VRAMShare fork: direct mode for this communicator
 
@@ -90,6 +92,7 @@ struct ncclPeerInfo {
   int64_t vramshareBuffSize;  // VRAMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
   int vramshareOverP2p;  // VRAMShare fork: NCCL_VRAMSHARE_OVER_P2P on this rank (-1 auto, 0, 1)
   int vramshareDirect;   // VRAMShare fork: NCCL_VRAMSHARE_DIRECT on this rank (both ends of a connection must have it)
+  int vramshareOneMsg;   // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG's limit on this rank (the ranks take the smallest)
   uint32_t cftMulticastCliqueId;
 };
 

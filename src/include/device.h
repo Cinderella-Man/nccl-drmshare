@@ -458,6 +458,7 @@ struct ncclKernelComm {
   int p2pChunkSize;
   bool p2pCrossClique;
   int isAllNvlink;
+  int vramshareOneMsg;  // VRAMShare fork: ncclComm::vramshareOneMsg (bytes per channel, 0: off)
 
   int* denseToUserRank;
 

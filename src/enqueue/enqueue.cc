@@ -2477,6 +2477,15 @@ static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl*
   case ncclPatternRingTwice:
     nstepsPerLoop = 2 * (comm->nRanks - 1);
     nchunksPerLoop = comm->nRanks;
+    // VRAMShare fork: the two-rank all-reduce in one message (all_reduce.h, runRingTwoRanksOneMsg): one chunk of one
+    // step per loop, sent once and received once on each connection.
+    // The kernel decides by the same bytes per channel (all_reduce.h, RunWorkColl ... NCCL_PROTO_LL).
+    if (comm->vramshareOneMsg > 0 && comm->nRanks == 2 && info->func == ncclFuncAllReduce &&
+        info->algorithm == NCCL_ALGO_RING && info->protocol == NCCL_PROTO_LL && nChannels == 1 &&
+        nBytes <= (size_t)comm->vramshareOneMsg) {
+      nstepsPerLoop = 1;
+      nchunksPerLoop = 1;
+    }
     break;
   case ncclPatternNvlsTree:
     nstepsPerLoop = 1;

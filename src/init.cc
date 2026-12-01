@@ -741,6 +741,7 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.nNodes = comm->nNodes;
   tmpCommAndChans.comm.abortFlag = comm->abortFlagDev;
   tmpCommAndChans.comm.isAllNvlink = comm->isAllNvlink;
+  tmpCommAndChans.comm.vramshareOneMsg = comm->vramshareOneMsg;  // VRAMShare fork
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     tmpCommAndChans.comm.buffSizes[p] = comm->buffSizes[p];
   }
@@ -929,6 +930,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->vramshare = ncclParamVramshareTransport() ? 1 : 0;  // VRAMShare fork: who may take part in the pair check
   info->vramshareOverP2p = vramshareOverP2pSetting();  // VRAMShare fork: both ends of a pair must agree (transport.cc)
   info->vramshareDirect = info->vramshare && vramshareDirectSetting() ? 1 : 0;  // VRAMShare fork: both ends must agree
+  info->vramshareOneMsg = vramshareOneMsgSetting();  // VRAMShare fork: every rank must agree (initTransportsRank)
   {  // VRAMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
     const char* bs = vramshareEnv("NCCL_VRAMSHARE_BUFFSIZE");
     // direct mode (NCCL_VRAMSHARE_DIRECT=1): kernel stores like CUDA P2P, NCCL's own sizes unless asked
@@ -1345,6 +1347,13 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclCalloc(&comm->peerInfo, nranks + 1), ret, fail); // Extra rank to represent CollNet root
   NCCLCHECKGOTO(fillInfo(comm, comm->peerInfo + rank, comm->commHash), ret, fail);
   NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, comm->peerInfo, sizeof(struct ncclPeerInfo)), ret, fail);
+  // VRAMShare fork: the one-message all-reduce (two ranks) only when every rank has it on: the kernels of both ranks
+  // must take the same branch, or they wait for steps that never come.
+  comm->vramshareOneMsg = nranks == 2 ? comm->peerInfo[0].vramshareOneMsg : 0;
+  for (int r = 0; r < nranks; r++) comm->vramshareOneMsg = std::min(comm->vramshareOneMsg, comm->peerInfo[r].vramshareOneMsg);
+  if (nranks == 2 && rank == 0)
+    INFO(NCCL_INIT, "VRAMShare: all-reduce of two ranks in one message (LL) up to %d bytes per channel%s",
+         comm->vramshareOneMsg, comm->vramshareOneMsg ? "" : " (off)");
   COMPILER_ATOMIC_STORE(&comm->peerInfoValid, true, std::memory_order_release);
 
   comm->cuMemSupport = 1;
