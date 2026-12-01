@@ -11,6 +11,8 @@
 #include "nvmlwrap.h"
 #include "xml.h"
 #include "os.h"
+
+const char* vramshareEnv(const char* name);  // VRAMShare fork (transport/vramshare.cc)
 #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -686,7 +688,37 @@ ncclResult_t ncclTopoGetXmlFromSys(struct ncclXmlNode* pciNode, struct ncclXml* 
           "", "2.5 GT/s PCIe", "5.0 GT/s PCIe", "8.0 GT/s PCIe", "16.0 GT/s PCIe", "32.0 GT/s PCIe", "64.0 GT/s PCIe"
         };
         if (linkGen <= 6) {
-          NCCLCHECKGOTO(xmlSetAttr(pciNode, "link_speed", speeds[linkGen]), ret, exit);
+          const char* speed = speeds[linkGen];
+#if NCCL_OS_LINUX
+          // VRAMShare fork: NVML's *current* generation is what the link runs at this moment, and an idle GeForce card
+          // trains its link down to 2.5 GT/s (P8). A communicator made then models every PCIe hop at a fraction of its
+          // speed for its whole life: on two RTX 3090s Ring/Simple from 2 KiB instead of 256 KiB, all-reduces of 2 to
+          // 32 KiB twice as slow (measured 2026-12-01, NCCL 2.32.6 and 2.32.7 alike). The link trains back up as
+          // soon as data moves, so take the most the device and its port both allow, as NCCL already does for every
+          // device NVML does not know (below). NCCL_VRAMSHARE_CURRENT_LINK_SPEED=1 keeps NVML's current value.
+          char maxSpeedStr[MAX_STR_LEN];
+          const char* keep = vramshareEnv("NCCL_VRAMSHARE_CURRENT_LINK_SPEED");
+          if (path && !(keep && atoi(keep) != 0)) {
+            char deviceSpeedStr[MAX_STR_LEN], portSpeedStr[MAX_STR_LEN];
+            float deviceSpeed = 0, portSpeed = 0, currentSpeed = 0;
+            NCCLCHECKGOTO(ncclOsTopoGetStrFromSys(path, "max_link_speed", deviceSpeedStr, sizeof(deviceSpeedStr)), ret,
+                          exit);
+            NCCLCHECKGOTO(ncclOsTopoGetStrFromSys(path, "../max_link_speed", portSpeedStr, sizeof(portSpeedStr)), ret,
+                          exit);
+            sscanf(deviceSpeedStr, "%f GT/s", &deviceSpeed);
+            sscanf(portSpeedStr, "%f GT/s", &portSpeed);
+            sscanf(speed, "%f GT/s", &currentSpeed);
+            const char* maxStr = portSpeed < deviceSpeed ? portSpeedStr : deviceSpeedStr;
+            float maxSpeed = portSpeed < deviceSpeed ? portSpeed : deviceSpeed;
+            if (maxSpeed > currentSpeed && strstr(maxStr, "GT/s") != NULL) {
+              INFO(NCCL_GRAPH | NCCL_INIT, "VRAMShare: GPU %s link at %s now (idle), modeled at %s (its maximum)", busId,
+                   speed, maxStr);
+              snprintf(maxSpeedStr, sizeof(maxSpeedStr), "%s", maxStr);
+              speed = maxSpeedStr;
+            }
+          }
+#endif
+          NCCLCHECKGOTO(xmlSetAttr(pciNode, "link_speed", speed), ret, exit);
         }
       } else {
         NCCLCHECKGOTO(xmlSetAttr(pciNode, "link_speed", "16.0 GT/s PCIe"), ret, exit);
