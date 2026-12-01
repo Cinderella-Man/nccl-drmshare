@@ -120,8 +120,11 @@ __device__ __forceinline__ void runRingTwoRanksOneMsg(int tid, int nthreads, str
 // in one order fixed by ring position (recvHeldReduce3Copy), so the results are bit-identical on all ranks, in place
 // too (the own input is read before the output is written, by the same thread). Per chunk (one LL step) two sends and
 // two receives on each connection: calcCollChunking counts the same.
+// Not inlined: inlined into RunWorkColl's LL ring it made every LL all-reduce slower, two ranks included (two RTX
+// 3090s over CUDA P2P, 8 KiB: 9.9 us against 9.1 not inlined; three, 12 KiB: 15.0 against 14.1). The call costs this
+// path about 0.5 us (three RTX 3090s, up to 384 B: 8.9-9.2 us against 8.4-8.5 inlined, 10.5-10.9 for the ring).
 template <typename T, typename RedOp, typename Proto>
-__device__ __forceinline__ void runRingThreeRanksTwoMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
+__device__ __noinline__ void runRingThreeRanksTwoMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
   ncclRing* ring = &ncclShmem.channel.ring;
   const int pos = ring->index;
   ssize_t gridOffset;
