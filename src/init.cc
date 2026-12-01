@@ -928,9 +928,13 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->busId = comm->busId;
   info->drmshare = ncclParamDrmshareTransport() ? 1 : 0;  // DRMShare fork: who may take part in the pair check
   info->drmshareOverP2p = drmshareOverP2pSetting();  // DRMShare fork: both ends of a pair must agree (transport.cc)
+  info->drmshareDirect = info->drmshare && drmshareDirectSetting() ? 1 : 0;  // DRMShare fork: both ends must agree
   {  // DRMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
     const char* bs = ncclGetEnv("NCCL_DRMSHARE_BUFFSIZE");
-    long long v = bs ? strtoll(bs, NULL, 0) : (16LL << 20);
+    // direct mode (NCCL_DRMSHARE_DIRECT=1): kernel stores like CUDA P2P, NCCL's own sizes unless asked
+    // (with NCCL_DRMSHARE_SPLIT_BYTES the large lane keeps the copy engines, and their 16 MiB)
+    long long v = bs ? strtoll(bs, NULL, 0)
+                     : (drmshareDirectSetting() && ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") == NULL) ? 0 : (16LL << 20);
     info->drmshareBuffSize = (info->drmshare && ncclGetEnv("NCCL_BUFFSIZE") == NULL && v > 0 && v <= (1LL << 30)) ? v : 0;
   }
   CUCHECK(cuDeviceGetUuid((CUuuid*)&info->gpuUuid, currentDev));
@@ -1256,8 +1260,8 @@ static int drmshareLaneMask(struct ncclComm* comm, int* withDrmOut) {
   int withDrm = 0, n = comm->nRanks;
   for (int r = 0; r < n; r++) withDrm += comm->peerInfo[r].drmshare ? 1 : 0;
   if (withDrmOut) *withDrmOut = withDrm;
-  if (comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0)
-    return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);
+  if (ncclDrmshareIsSmallLane(comm))  // with NCCL_DRMSHARE_DIRECT=1 on every rank: DRMShare direct before SHM
+    return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM) | (ncclDrmshareCommDirect(comm) ? (1 << TRANSPORT_DRMSHARE) : 0);
   if (withDrm == n) return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM);
   if (withDrm == 0) return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE);
   return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_DRMSHARE);
@@ -1902,7 +1906,15 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   // DRMShare fork: the pair check for GPUs driven by other processes (collective; proxy calls work from here on)
   NCCLCHECKGOTO(ncclDrmshareInitPairs(comm), ret, fail);
   // DRMShare fork: the two lanes' transports before any connection (the rings connect below without runtime connect)
-  if (ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") != NULL) comm->drmshareTransportMask = drmshareLaneMask(comm, NULL);
+  if (ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") != NULL) {
+    comm->drmshareTransportMask = drmshareLaneMask(comm, NULL);
+  } else {
+    // direct mode on every rank (NCCL_DRMSHARE_DIRECT=1): DRMShare carries every protocol, so no companion is needed;
+    // the communicator tries P2P, then DRMShare, then SHM for the pairs DRMShare refuses
+    bool allDirect = true;
+    for (int r = 0; r < comm->nRanks; r++) allDirect = allDirect && comm->peerInfo[r].drmshareDirect;
+    if (allDirect) comm->drmshareTransportMask = drmshareLaneMask(comm, NULL);
+  }
 
   if (ncclParamRasDiagnostics() && comm->rank == 0) ncclRunRasDiagnostics(comm);
   if (ncclParamDiagnostics()) ncclRunDiagnostics(comm);
@@ -3093,7 +3105,7 @@ ncclResult_t ncclDrmshareFinish() {
     if (withDrm != 0 && withDrm != n && comms[i]->rank == 0)
       WARN("NCCL_DRMSHARE_TRANSPORT is set on %d of %d ranks: the large lane uses NCCL's own transports (set it on every "
            "rank)", withDrm, n);
-    small[i]->drmshareTransportMask = (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM);  // also set at its init when named
+    small[i]->drmshareTransportMask = drmshareLaneMask(small[i], NULL);  // also set at its init when named
     comms[i]->drmshareSmall = small[i];
     comms[i]->drmshareSplitBytes = split;
     // The network lane carries NCCL's Simple protocol only: LL and LL128 rely on flags written together with the data,
@@ -3110,8 +3122,10 @@ ncclResult_t ncclDrmshareFinish() {
       }
     }
   }
-  INFO(NCCL_INIT, "NCCL_DRMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); all-reduces below go through shared memory, from there "
-       "through the network", split, comms.size());
+  INFO(NCCL_INIT, "NCCL_DRMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); calls below go through %s, from there through the "
+       "large lane", split, comms.size(),
+       comms.empty() || !ncclDrmshareCommDirect(small[0]) ? "shared memory (or CUDA P2P)"
+                                                          : "DRMShare direct mode (or CUDA P2P; shared memory for refused pairs)");
   return ncclSuccess;
 }
 

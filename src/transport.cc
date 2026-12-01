@@ -56,7 +56,8 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   static const int drmshareOverP2p[NTRANSPORTS] = {TRANSPORT_DRMSHARE, TRANSPORT_P2P, TRANSPORT_SHM, TRANSPORT_NET,
                                                    TRANSPORT_COLLNET};
   bool drmshareFirstOrder = comm->drmshareTransportMask & (1 << TRANSPORT_DRMSHARE);
-  bool shmChannel = drmshareFirstOrder && drmshareShmChannel(channelId);  // NCCL_DRMSHARE_CHANNEL_MIX
+  // NCCL_DRMSHARE_CHANNEL_MIX: the large lane only (the companion's DRMShare is direct mode)
+  bool shmChannel = drmshareFirstOrder && !ncclDrmshareIsSmallLane(comm) && drmshareShmChannel(channelId);
   const int* order = drmshareFirstOrder ? drmshareFirst : nullptr;
   if (drmshareFirstOrder && !shmChannel && ncclDrmshareBeforeP2p(comm, myInfo, peerInfo)) {
     order = drmshareOverP2p;

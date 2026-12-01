@@ -22,6 +22,9 @@
  * Each pair of cards is checked before its first connection (drmsharePair: writes across, read back on both sides); a
  * pair that fails is refused, and the large lane then takes it through SHM. Ordering: readback (the default; release
  * with NCCL_DRMSHARE_ORDER=release, only for machines where every card's link is fast).
+ * Direct mode (NCCL_DRMSHARE_DIRECT=1 on every rank): no copy engine; the receiver's buffers are mapped for the sender's
+ * CUDA through DRMShare's import, and NCCL's kernels store into them, every protocol (see drmshareCudaImport). With
+ * NCCL_DRMSHARE_SPLIT_BYTES only the small lane's companion goes direct; the large lane keeps the copy engines.
  *
  * SPDX-License-Identifier: Apache-2.0 (as NCCL)
  *************************************************************************/
@@ -37,6 +40,9 @@
 #include "ipcsocket.h"
 
 #include <vulkan/vulkan.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <atomic>
 #include <cstdarg>
@@ -78,6 +84,36 @@ static void drmshareFallbackNote(const char* fmt, ...) {
 #include <vector>
 
 NCCL_PARAM(DrmshareTransport, "DRMSHARE_TRANSPORT", 0);
+
+// NCCL_DRMSHARE_DIRECT=1: CUDA stores into DRMShare-imported memory instead of copy engines (direct mode, below)
+int drmshareDirectSetting() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = getenv("NCCL_DRMSHARE_DIRECT");
+    v = (e && atoi(e) != 0) ? 1 : 0;
+  }
+  return v;
+}
+
+// The small lane's companion (NCCL_DRMSHARE_SPLIT_BYTES: named "drmshare-small" by ncclDrmshareFinish in init.cc).
+bool ncclDrmshareIsSmallLane(const struct ncclComm* comm) {
+  return comm && comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0;
+}
+
+// Direct mode for this communicator's DRMShare connections. Every rank must have NCCL_DRMSHARE_DIRECT=1, so that both
+// ends of a connection decide alike. With NCCL_DRMSHARE_SPLIT_BYTES only the small lane's companion goes direct (it
+// carried its calls through host memory before): those calls are latency-bound, and the GPU's own stores are the
+// fastest way for them (vLLM decode on two RTX 3090s: as fast as CUDA P2P). The large lane keeps the copy engines,
+// which move large steps faster over slow links and leave the GPU's cores to the program (Tesla V100 + RTX 3090 on
+// x4 Gen3: 2.75 against 2.42-2.50 GB/s at 128 MiB; GPT training -18 % per step against host memory, direct -3 %).
+bool ncclDrmshareCommDirect(const struct ncclComm* comm) {
+  if (!drmshareDirectSetting() || comm == nullptr || comm->peerInfo == nullptr) return false;
+  for (int r = 0; r < comm->nRanks; r++)
+    if (!comm->peerInfo[r].drmshareDirect) return false;
+  if (ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") != NULL) return ncclDrmshareIsSmallLane(comm);
+  return true;
+}
+
 
 namespace {
 
@@ -388,6 +424,151 @@ ncclResult_t cudaMapVk(DrmshareGpu* g, const DrmshareMem& m, cudaExternalMemory_
   return ncclSuccess;
 }
 
+// ------------------------------------------------------------ direct mode: a CUDA pointer into the other card's memory
+// NCCL_DRMSHARE_DIRECT=1 (every rank): the receiver's buffers (NCCL's ncclRecvMem with the tail, then the LL, LL128 and
+// Simple buffers, laid out as the P2P transport lays them out) are one Vulkan allocation exported as a dma-buf; the
+// sender's nvidia-drm imports it through DRMShare, nvidia-drm's own DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY puts the
+// RM object behind that import into an empty /dev/nvidiactl fd (as NVIDIA's Vulkan driver does to map an imported
+// dma-buf), and CUDA imports that fd as an opaque fd. NCCL's kernels on the sender then store into the receiver's memory
+// directly, every protocol, no proxy (as the P2P transport's write mode does). Measured with plain kernels on NVIDIA's
+// closed 580 (Tesla V100, RTX 3090, RTX 2060) and 615 (RTX 3090s): every word right, as fast as CUDA P2P where both
+// exist (2026-12-01). Not CUDA peer access: cudaDeviceCanAccessPeer stays 0.
+// (drmshareDirectSetting, before the anonymous namespace: init.cc reads it)
+struct DrmPrimeHandle {  // struct drm_prime_handle (drm.h)
+  uint32_t handle, flags;
+  int32_t fd;
+};
+struct DrmGemClose {  // struct drm_gem_close
+  uint32_t handle, pad;
+};
+struct NvDrmExportDmabufMemory {  // struct drm_nvidia_gem_export_dmabuf_memory_params (nv_drm_common_ioctl.h)
+  uint32_t handle, pad;
+  uint64_t nvkmsParamsPtr, nvkmsParamsSize;
+};
+struct NvKmsExportMemoryParams {  // struct NvKmsKapiPrivExportMemoryParams (nvkms-kapi-private.h)
+  int memFd;
+};
+#define DRMSHARE_IOCTL_PRIME_FD_TO_HANDLE _IOWR('d', 0x2e, DrmPrimeHandle)
+#define DRMSHARE_IOCTL_GEM_CLOSE _IOW('d', 0x09, DrmGemClose)
+#define DRMSHARE_IOCTL_NV_EXPORT_DMABUF_MEMORY _IOWR('d', 0x40 + 0x0d, NvDrmExportDmabufMemory)
+
+// The render node of a CUDA device (by PCI address), opened once per process and GPU; -1 when there is none.
+int drmshareRenderFd(int cudaDev) {
+  static std::mutex mu;
+  static std::map<int, int> fds;
+  std::lock_guard<std::mutex> lk(mu);
+  auto it = fds.find(cudaDev);
+  if (it != fds.end()) return it->second;
+  int fd = -1;
+  char bus[32] = "";
+  if (cudaDeviceGetPCIBusId(bus, sizeof bus, cudaDev) == cudaSuccess) {
+    for (char* c = bus; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (DIR* d = opendir("/sys/class/drm")) {
+      while (dirent* e = readdir(d)) {
+        if (strncmp(e->d_name, "renderD", 7) != 0) continue;
+        char real[PATH_MAX];
+        if (realpath((std::string("/sys/class/drm/") + e->d_name + "/device").c_str(), real) == nullptr) continue;
+        const char* base = strrchr(real, '/');
+        if (base && strcmp(base + 1, bus) == 0) {
+          fd = open((std::string("/dev/dri/") + e->d_name).c_str(), O_RDWR | O_CLOEXEC);
+          break;
+        }
+      }
+      closedir(d);
+    }
+  }
+  fds[cudaDev] = fd;
+  return fd;
+}
+
+struct DrmshareCudaImport {
+  int renderFd = -1;
+  uint32_t gem = 0;
+  cudaExternalMemory_t ext = nullptr;
+  void* ptr = nullptr;
+  size_t size = 0;
+};
+
+// Maps the dma-buf `dmabufFd` (another GPU's memory, exported through DRMShare) for the current CUDA device `cudaDev`.
+// The fd stays the caller's. On failure *why says what failed and nothing is left behind.
+ncclResult_t drmshareCudaImport(int cudaDev, int dmabufFd, size_t size, DrmshareCudaImport* out, std::string* why) {
+  *out = DrmshareCudaImport{};
+  out->renderFd = drmshareRenderFd(cudaDev);
+  if (out->renderFd < 0) {
+    *why = "no DRM render node for this GPU (is the user in the render group?)";
+    return ncclSystemError;
+  }
+  DrmPrimeHandle ph{0, 0, dmabufFd};
+  if (ioctl(out->renderFd, DRMSHARE_IOCTL_PRIME_FD_TO_HANDLE, &ph) < 0) {
+    *why = std::string("PRIME_FD_TO_HANDLE: ") + strerror(errno) + " (DRMShare's nvidia-drm with peer_vidmem_dmabuf=1?)";
+    return ncclSystemError;
+  }
+  out->gem = ph.handle;
+  int xfd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+  NvKmsExportMemoryParams kp{xfd};
+  NvDrmExportDmabufMemory ep{ph.handle, 0, (uint64_t)(uintptr_t)&kp, sizeof kp};
+  if (xfd < 0 || ioctl(out->renderFd, DRMSHARE_IOCTL_NV_EXPORT_DMABUF_MEMORY, &ep) < 0) {
+    *why = std::string(xfd < 0 ? "open /dev/nvidiactl: " : "NVIDIA_GEM_EXPORT_DMABUF_MEMORY: ") + strerror(errno);
+    if (xfd >= 0) close(xfd);
+    DrmGemClose gc{out->gem, 0};
+    ioctl(out->renderFd, DRMSHARE_IOCTL_GEM_CLOSE, &gc);
+    *out = DrmshareCudaImport{};
+    return ncclSystemError;
+  }
+  off_t whole = lseek(dmabufFd, 0, SEEK_END);  // the import takes the object's exact size; `size` is mapped
+  (void)lseek(dmabufFd, 0, SEEK_SET);
+  cudaExternalMemoryHandleDesc d;
+  memset(&d, 0, sizeof d);
+  d.type = cudaExternalMemoryHandleTypeOpaqueFd;
+  d.handle.fd = xfd;  // CUDA owns it on success
+  d.size = whole >= (off_t)size ? (size_t)whole : size;
+  cudaError_t e = cudaImportExternalMemory(&out->ext, &d);
+  if (e == cudaSuccess) {
+    cudaExternalMemoryBufferDesc bd;
+    memset(&bd, 0, sizeof bd);
+    bd.size = size;
+    e = cudaExternalMemoryGetMappedBuffer(&out->ptr, out->ext, &bd);
+    if (e != cudaSuccess) cudaDestroyExternalMemory(out->ext);
+  } else {
+    close(xfd);
+  }
+  if (e != cudaSuccess) {
+    *why = std::string("CUDA's import: ") + cudaGetErrorString(e);
+    (void)cudaGetLastError();
+    DrmGemClose gc{out->gem, 0};
+    ioctl(out->renderFd, DRMSHARE_IOCTL_GEM_CLOSE, &gc);
+    *out = DrmshareCudaImport{};
+    return ncclSystemError;
+  }
+  out->size = size;
+  return ncclSuccess;
+}
+
+void drmshareCudaRelease(DrmshareCudaImport* im) {
+  if (im->ptr) (void)cudaFree(im->ptr);
+  if (im->ext) (void)cudaDestroyExternalMemory(im->ext);
+  if (im->gem && im->renderFd >= 0) {
+    DrmGemClose gc{im->gem, 0};
+    ioctl(im->renderFd, DRMSHARE_IOCTL_GEM_CLOSE, &gc);
+  }
+  *im = DrmshareCudaImport{};
+}
+
+// The receiver's block in direct mode: [ncclRecvMem][LL][LL128][SIMPLE], as the P2P transport (write mode) lays it out.
+size_t drmshareDirectBlockSize(struct ncclComm* comm) {
+  size_t s = sizeof(struct ncclRecvMem);
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) s += comm->buffSizes[p];
+  return (s + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1);
+}
+void drmshareDirectBuffs(struct ncclComm* comm, char* block, struct ncclConnInfo* conn) {
+  char* buff = block + sizeof(struct ncclRecvMem);
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
+    conn->buffs[p] = buff;
+    buff += comm->buffSizes[p];
+  }
+  conn->stepSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
+}
+
 // ------------------------------------------------------------ shared state (one process: plain pointers)
 struct drmshareShared {  // pinned host memory: sendMem.head (receiver's kernel -> sender's kernel), recvMem.tail (sender's
   struct ncclSendMem sendMem;  //   proxy -> receiver's kernel)
@@ -406,7 +587,7 @@ struct drmshareRecvBuff {  // receiver side, lives until recvFree
 // Pull: for a receiver whose memory must not be read across (NCCL_DRMSHARE_NOREAD, e.g. the Tesla V100 behind an AMD
 // chipset: DRMShare's stress campaign, S4), the receiver's proxy copies from the sender's buffer with its own copy
 // engine; its reads complete only with the data, and its own fence covers its local writes.
-enum { DRMSHARE_PUSH = 1, DRMSHARE_PULL = 2 };
+enum { DRMSHARE_PUSH = 1, DRMSHARE_PULL = 2, DRMSHARE_DIRECT = 3 };  // DIRECT: CUDA stores, no copier (above)
 
 // How a step is known to have landed before the receiver's tail is raised (NCCL_DRMSHARE_ORDER):
 //   readback (the default since 2026-11-27): push with a 4-byte read-back (a PCIe read does not pass earlier writes),
@@ -1113,6 +1294,8 @@ const uint64_t DRMSHARE_MAGIC = 0x44524d5354524e53ull;  // "DRMSTRNS"
 
 struct drmshareSendResources {
   drmshareSendProxy* proxy = nullptr;
+  int direct = 0;               // direct mode: the receiver's block mapped for this GPU's CUDA (imp)
+  DrmshareCudaImport imp;
 };
 struct drmshareRecvResources {
   drmshareRecvBuff* buff = nullptr;
@@ -1821,6 +2004,7 @@ bool ncclDrmshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, st
     }
     return false;
   }
+  if (ncclDrmshareIsSmallLane(comm)) return false;  // the companion keeps CUDA P2P first (its stores = direct mode's)
   if (s == 0) return false;
   if (s == 1) return true;  // canConnect still refuses a pair whose check failed: P2P (then SHM) takes it
   if (drmshareSameProcess(info1, info2) && info1->cudaDev == info2->cudaDev) return false;
@@ -1837,8 +2021,10 @@ static ncclResult_t drmshareSendSetup(struct ncclComm* comm, struct ncclTopoGrap
   drmshareSendResources* res = new drmshareSendResources;
   send->transportResources = res;
   int xproc = drmshareSameProcess(myInfo, peerInfo) ? 0 : 1;
+  res->direct = ncclDrmshareCommDirect(comm) ? 1 : 0;  // the receiver decides the same
+  int req[2] = {xproc, res->direct};
   NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_DRMSHARE, 1, myInfo->rank, &send->proxyConn));
-  NCCLCHECK(ncclProxyCallBlocking(comm, &send->proxyConn, ncclProxyMsgSetup, &xproc, sizeof xproc, &res->proxy, sizeof(void*)));
+  NCCLCHECK(ncclProxyCallBlocking(comm, &send->proxyConn, ncclProxyMsgSetup, req, sizeof req, &res->proxy, sizeof(void*)));
   drmshareSendProxy* p = res->proxy;
   drmshareConnectInfo* info = (drmshareConnectInfo*)connectInfo;
   memset(info, 0, sizeof *info);
@@ -1852,11 +2038,15 @@ static ncclResult_t drmshareSendSetup(struct ncclComm* comm, struct ncclTopoGrap
     info->shared = p->shared;
     info->posted = p->ceRecvMem;
   }
-  // the send buffer as a dma-buf, for a receiver that pulls (it closes it when it pushes)
-  if (exportFd(p->gpu, p->local, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &info->fd) != VK_SUCCESS) info->fd = -1;
+  // the send buffer as a dma-buf, for a receiver that pulls (it closes it when it pushes); none in direct mode
+  info->fd = -1;
+  if (!res->direct &&
+      exportFd(p->gpu, p->local, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &info->fd) != VK_SUCCESS)
+    info->fd = -1;
   if (xproc) info->fd = drmshareSendFd(comm, peerInfo->rank, info->fd);  // into the receiver's process
-  INFO(NCCL_INIT | NCCL_P2P, "Channel %02d/%d : %d[%d] -> %d[%d] via DRM (Vulkan copy engine, DRMShare%s)", channelId,
-       connIndex, myInfo->rank, myInfo->cudaDev, peerInfo->rank, peerInfo->cudaDev, xproc ? ", other process" : "");
+  INFO(NCCL_INIT | NCCL_P2P, "Channel %02d/%d : %d[%d] -> %d[%d] via DRM (%s, DRMShare%s)", channelId, connIndex,
+       myInfo->rank, myInfo->cudaDev, peerInfo->rank, peerInfo->cudaDev,
+       res->direct ? "CUDA stores into the peer's memory" : "Vulkan copy engine", xproc ? ", other process" : "");
   return ncclSuccess;
 }
 
@@ -1871,11 +2061,14 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
   res->xproc = drmshareSameProcess(myInfo, peerInfo) ? 0 : 1;
   int order = drmshareOrderFor(myInfo, peerInfo);
   bool noRead = drmshareNoRead(myInfo->cudaDev);
-  bool autoPull = drmshareAutoPull(comm, myInfo, peerInfo);
-  res->mode = (order == DRMSHARE_ORDER_READBACK && (noRead || autoPull)) ? DRMSHARE_PULL : DRMSHARE_PUSH;
+  bool direct = ncclDrmshareCommDirect(comm);  // the sender decides the same
+  bool autoPull = !direct && drmshareAutoPull(comm, myInfo, peerInfo);
+  res->mode = direct ? DRMSHARE_DIRECT
+              : (order == DRMSHARE_ORDER_READBACK && (noRead || autoPull)) ? DRMSHARE_PULL : DRMSHARE_PUSH;
   b->gpu = drmshareGpu(myInfo->cudaDev);
   if (b->gpu == nullptr) return ncclSystemError;
-  size_t size = comm->buffSizes[NCCL_PROTO_SIMPLE];
+  // direct mode: the whole block (tail, LL, LL128, Simple); otherwise the Simple buffer
+  size_t size = direct ? drmshareDirectBlockSize(comm) : comm->buffSizes[NCCL_PROTO_SIMPLE];
   VkResult vr = allocExportable(b->gpu, size,
                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
                                 b->mem);
@@ -1884,6 +2077,13 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
     return ncclSystemError;
   }
   NCCLCHECK(cudaMapVk(b->gpu, b->mem, &b->ext, &b->devPtr));
+  if (direct) {  // the tail and the LL flags start at zero (Vulkan memory comes uncleared)
+    cudaStream_t st;
+    CUDACHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CUDACHECK(cudaMemsetAsync(b->devPtr, 0, size, st));
+    CUDACHECK(cudaStreamSynchronize(st));
+    CUDACHECK(cudaStreamDestroy(st));
+  }
   drmshareConnectInfo* info = (drmshareConnectInfo*)connectInfo;
   memset(info, 0, sizeof *info);
   info->magic = DRMSHARE_MAGIC;
@@ -1893,10 +2093,10 @@ static ncclResult_t drmshareRecvSetup(struct ncclComm* comm, struct ncclTopoGrap
   info->xproc = res->xproc;
   info->rank = myInfo->rank;
   info->size = size;
-  if (res->mode == DRMSHARE_PUSH &&
-      exportFd(b->gpu, b->mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &info->fd) != VK_SUCCESS)
+  bool exported = res->mode == DRMSHARE_PUSH || res->mode == DRMSHARE_DIRECT;
+  if (exported && exportFd(b->gpu, b->mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &info->fd) != VK_SUCCESS)
     return ncclSystemError;
-  if (res->mode == DRMSHARE_PUSH && res->xproc) {  // into the sender's process, where its proxy imports it
+  if (exported && res->xproc) {  // into the sender's process, where its proxy (push) or its CUDA (direct) imports it
     info->fd = drmshareSendFd(comm, peerInfo->rank, info->fd);
     if (info->fd < 0) {
       WARN("DRMShare: handing the receive buffer of rank %d to rank %d's process failed", myInfo->rank, peerInfo->rank);
@@ -1919,6 +2119,28 @@ static ncclResult_t drmshareSendConnect(struct ncclComm* comm, struct ncclConnec
   drmshareConnectInfo* info = (drmshareConnectInfo*)connectInfo;
   if (info->magic != DRMSHARE_MAGIC) return ncclInternalError;
   drmshareSendProxy* p = res->proxy;
+  if (info->mode == DRMSHARE_DIRECT) {  // the receiver's block mapped here: NCCL's kernels store into it
+    if (!res->direct) {
+      if (info->fd >= 0) close(info->fd);
+      return ncclInternalError;
+    }
+    std::string why;
+    ncclResult_t r = drmshareCudaImport(comm->cudaDev, info->fd, info->size, &res->imp, &why);
+    if (info->fd >= 0) close(info->fd);
+    if (r != ncclSuccess) {
+      WARN("DRMShare: direct mode: mapping rank %d's receive buffers for CUDA device %d failed: %s", info->rank,
+           comm->cudaDev, why.c_str());
+      return r;
+    }
+    struct ncclRecvMem* remote = (struct ncclRecvMem*)res->imp.ptr;
+    drmshareDirectBuffs(comm, (char*)remote, &send->conn);
+    send->conn.tail = &remote->tail;  // in the receiver's memory, after the data on the same path
+    send->conn.head = &p->sharedDev->sendMem.head;
+    send->conn.ptrExchange = &p->sharedDev->sendMem.ptrExchange;
+    send->conn.redOpArgExchange = p->sharedDev->sendMem.redOpArgExchange;
+    send->proxyConn.proxyProgress = NULL;  // no copier
+    return ncclSuccess;
+  }
   send->conn.buffs[NCCL_PROTO_SIMPLE] = (char*)p->devPtr;
   send->conn.tail = &p->ceRecvMemDev->tail;
   send->conn.connFifo = p->ceRecvMemDev->connFifo;
@@ -1948,6 +2170,16 @@ static ncclResult_t drmshareRecvConnect(struct ncclComm* comm, struct ncclConnec
     if (info->shared == nullptr) return ncclInternalError;
     res->shared = res->sharedDev = info->shared;
   }
+  if (res->mode == DRMSHARE_DIRECT) {  // the block is local: the sender's kernels store into it
+    struct ncclRecvMem* local = (struct ncclRecvMem*)res->buff->devPtr;
+    drmshareDirectBuffs(comm, (char*)local, &recv->conn);
+    recv->conn.tail = &local->tail;
+    recv->conn.head = &res->sharedDev->sendMem.head;
+    recv->conn.ptrExchange = &res->sharedDev->sendMem.ptrExchange;
+    recv->conn.redOpArgExchange = res->sharedDev->sendMem.redOpArgExchange;
+    if (info->fd >= 0) close(info->fd);
+    return ncclSuccess;
+  }
   recv->conn.buffs[NCCL_PROTO_SIMPLE] = (char*)res->buff->devPtr;
   recv->conn.tail = &res->sharedDev->recvMem.tail;
   recv->conn.head = &res->sharedDev->sendMem.head;
@@ -1970,7 +2202,9 @@ static ncclResult_t drmshareRecvConnect(struct ncclComm* comm, struct ncclConnec
 }
 
 static ncclResult_t drmshareSendFree(struct ncclComm* comm, struct ncclConnector* send) {
-  delete (drmshareSendResources*)send->transportResources;
+  drmshareSendResources* res = (drmshareSendResources*)send->transportResources;
+  if (res) drmshareCudaRelease(&res->imp);
+  delete res;
   send->transportResources = nullptr;
   return ncclSuccess;
 }
@@ -1997,20 +2231,24 @@ static ncclResult_t drmshareSendProxySetup(struct ncclProxyConnection* connectio
   if (respSize != sizeof(void*)) return ncclInternalError;
   drmshareSendProxy* p = new drmshareSendProxy;
   connection->transportResources = p;
-  p->xproc = (reqSize == sizeof(int) && reqBuff && *(int*)reqBuff) ? 1 : 0;
+  const int* rq = (const int*)reqBuff;
+  p->xproc = (reqSize >= (int)sizeof(int) && rq && rq[0]) ? 1 : 0;
+  int direct = (reqSize >= 2 * (int)sizeof(int) && rq && rq[1]) ? 1 : 0;  // direct mode: no local buffer, no copier
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
   p->gpu = drmshareGpu(dev);
   if (p->gpu == nullptr) return ncclSystemError;
   p->buffSize = proxyState->buffSizes[NCCL_PROTO_SIMPLE];
-  VkResult vr = allocExportable(p->gpu, p->buffSize,
-                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-                                p->local);
-  if (vr != VK_SUCCESS) {
-    WARN("DRMShare: send buffer (%zu bytes) on CUDA device %d: VkResult %d", p->buffSize, dev, (int)vr);
-    return ncclSystemError;
+  if (!direct) {
+    VkResult vr = allocExportable(p->gpu, p->buffSize,
+                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                  p->local);
+    if (vr != VK_SUCCESS) {
+      WARN("DRMShare: send buffer (%zu bytes) on CUDA device %d: VkResult %d", p->buffSize, dev, (int)vr);
+      return ncclSystemError;
+    }
+    NCCLCHECK(cudaMapVk(p->gpu, p->local, &p->ext, &p->devPtr));
   }
-  NCCLCHECK(cudaMapVk(p->gpu, p->local, &p->ext, &p->devPtr));
   if (p->xproc) {
     // One block the receiver's process maps too (as the P2P transport's copy-engine mode shares its head and tail):
     // [drmshareShared: head, tail][ncclRecvMem: the sender kernel's posted tail and step sizes, read by a pulling receiver]

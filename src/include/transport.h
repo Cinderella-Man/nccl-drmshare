@@ -38,6 +38,9 @@ int64_t ncclParamDrmshareTransport();                       // DRMShare fork: NC
 bool ncclDrmshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2);
 int drmshareOverP2pSetting();
 const char* drmshareOverP2pName();
+int drmshareDirectSetting();  // DRMShare fork: NCCL_DRMSHARE_DIRECT (CUDA stores into DRMShare-imported memory)
+bool ncclDrmshareIsSmallLane(const struct ncclComm* comm);  // DRMShare fork: the NCCL_DRMSHARE_SPLIT_BYTES companion
+bool ncclDrmshareCommDirect(const struct ncclComm* comm);   // DRMShare fork: direct mode for this communicator
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations
@@ -85,6 +88,7 @@ struct ncclPeerInfo {
   int drmshare;  // DRMShare fork: this rank runs the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1)
   int64_t drmshareBuffSize;  // DRMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
   int drmshareOverP2p;  // DRMShare fork: NCCL_DRMSHARE_OVER_P2P on this rank (-1 auto, 0, 1)
+  int drmshareDirect;   // DRMShare fork: NCCL_DRMSHARE_DIRECT on this rank (both ends of a connection must have it)
   uint32_t cftMulticastCliqueId;
 };
 
