@@ -1723,6 +1723,18 @@ static bool ncclGraphStreamOrderingSerialize(struct ncclComm* comm) {
 
 // VRAMShare fork: NCCL_VRAMSHARE_FAST_ORDER (default 1): launches that follow each other on one user stream skip the
 // device stream's two waits (see struct ncclStrongStream in strongstream.h). 0: NCCL's own order every time.
+// VRAMShare fork: NCCL_VRAMSHARE_TUNING_CACHE (default 1): ncclGetAlgoInfo keeps the tuning result of recent calls per
+// communicator and reuses it for a call with the same inputs (no tuner plugin, no per-call algorithm selection). The
+// cost model then runs once per distinct call instead of on every call (it allocates a list node per candidate). 0: off.
+static bool vramshareTuningCache() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_TUNING_CACHE");
+    v = (e && atoi(e) == 0) ? 0 : 1;
+  }
+  return v == 1;
+}
+
 static bool vramshareFastOrder() {
   static int v = -1;
   if (v < 0) {
@@ -2331,6 +2343,28 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
   input.minCTAs = info->minCTAs;
   input.maxCTAs = info->maxCTAs;
   NCCLCHECK(ncclGetRegBuff(comm, info, &input.regBuff));
+  // VRAMShare fork: the result of an earlier call with the same inputs (vramshareTuningCache above).
+  struct ncclComm::vramshareTuneEntry key;
+  struct ncclComm::vramshareTuneEntry* slot = nullptr;
+  if (effAlgMask == 0 && comm->tuner == NULL && vramshareTuningCache()) {
+    memset(&key, 0, sizeof(key));
+    key.tuningMask = input.tuningMask; key.nBytes = nBytes; key.func = input.func; key.datatype = input.datatype;
+    key.redOp = input.redOp; key.devRedOp = input.devRedOp; key.numPipeOps = input.numPipeOps;
+    key.collNetSupport = input.collNetSupport; key.nvlsSupport = input.nvlsSupport; key.chunkSteps = input.chunkSteps;
+    key.sliceSteps = input.sliceSteps; key.minCTAs = input.minCTAs; key.maxCTAs = input.maxCTAs;
+    key.CTAPolicy = input.CTAPolicy; key.regBuff = input.regBuff; key.valid = 1;
+    uint64_t h = (uint64_t)nBytes * 0x9E3779B97F4A7C15ull ^ ((uint64_t)input.func << 8 | (uint64_t)input.datatype << 16 |
+                 (uint64_t)input.devRedOp << 24 | (uint64_t)input.numPipeOps << 32 | (uint64_t)input.regBuff << 40);
+    slot = &comm->vramshareTune[(h ^ (h >> 29)) & 63];
+    if (memcmp(slot, &key, offsetof(struct ncclComm::vramshareTuneEntry, algo)) == 0) {
+      info->algorithm = slot->algo;
+      info->protocol = slot->proto;
+      info->nWarps = slot->nWarps;
+      if (simInfo) simInfo->estimatedTime = slot->timeUs;
+      info->nMaxChannels = slot->maxChannels == 0 ? info->nMaxChannels : slot->maxChannels;
+      return ncclSuccess;
+    }
+  }
   struct ncclTuningResult_t bestTuning = NCCL_TUNING_RESULT_INIT;
   bestTuning.maxChannels = 0;
   if (effAlgMask != 0) {
@@ -2370,6 +2404,11 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
   if (simInfo) simInfo->estimatedTime = bestTuning.timeUs;
   TRACE(NCCL_COLL, "%ld Bytes -> Algo %d proto %d time %f", nBytes, info->algorithm, info->protocol, bestTuning.timeUs);
   info->nMaxChannels = bestTuning.maxChannels == 0 ? info->nMaxChannels : bestTuning.maxChannels;
+  if (slot != nullptr && info->algorithm != NCCL_ALGO_UNDEF && info->protocol != NCCL_PROTO_UNDEF) {
+    key.algo = info->algorithm; key.proto = info->protocol; key.nWarps = info->nWarps;
+    key.maxChannels = bestTuning.maxChannels; key.timeUs = bestTuning.timeUs;
+    *slot = key;
+  }
   return ncclSuccess;
 }
 
