@@ -880,7 +880,9 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
 // for a small call is far smaller than the specialized ring kernel (its LL ring all-reduce grew from 2,032 to 2,704
 // SASS instructions when the three-rank path was inlined there, and every LL all-reduce got slower, 2026-12-01).
 // Works of other functions run through ncclDevFuncTable as in any kernel; a part above the limit through runRingCall.
-template <typename T, typename RedOp>
+// NR: 2 or 3, the ranks this kernel is for (enqueue.cc picks it by the communicator's size), so each kernel holds one
+// path only; 0 holds both.
+template <typename T, typename RedOp, int NR>
 struct RunWorkBatchVsSmall {
   __device__ __forceinline__ void run() {
     int tid = threadIdx.x;
@@ -899,8 +901,9 @@ struct RunWorkBatchVsSmall {
                       &channelCount, &chunkCount);
       if ((ncclShmem.comm.nRanks == 2 || ncclShmem.comm.nRanks == 3) && ncclShmem.comm.vramshareOneMsg > 0 &&
           channelCount * (ssize_t)sizeof(T) <= (ssize_t)ncclShmem.comm.vramshareOneMsg) {
-        if (ncclShmem.comm.nRanks == 2) runRingTwoRanksOneMsg<T, RedOp, ProtoLL>(tid, subtn, work);
-        else runRingThreeRanksTwoMsgBody<T, RedOp, ProtoLL>(tid, subtn, work);
+        if (NR != 3 && ncclShmem.comm.nRanks == 2) runRingTwoRanksOneMsg<T, RedOp, ProtoLL>(tid, subtn, work);
+        else if (NR != 2 && ncclShmem.comm.nRanks == 3) runRingThreeRanksTwoMsgBody<T, RedOp, ProtoLL>(tid, subtn, work);
+        else runRingCall<T, RedOp, ProtoLL>(tid, subtn, work);
       } else {
         runRingCall<T, RedOp, ProtoLL>(tid, subtn, work);
       }
@@ -908,7 +911,7 @@ struct RunWorkBatchVsSmall {
   }
 };
 
-#define DEFINE_ncclDevKernelVsSmall(suffix, ty, specializedFnId) \
+#define DEFINE_ncclDevKernelVsSmall(suffix, ty, specializedFnId, nr) \
   __global__ void ncclDevKernel_##suffix(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K) { \
-    ncclKernelMain<specializedFnId, RunWorkBatchVsSmall<ty, FuncSum<ty>>>(&args4K.args); \
+    ncclKernelMain<specializedFnId, RunWorkBatchVsSmall<ty, FuncSum<ty>, nr>>(&args4K.args); \
   }

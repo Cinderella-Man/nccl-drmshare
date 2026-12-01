@@ -229,8 +229,8 @@ primary_to_index = {fn: i for (i,fn) in zip(range(len(primary_funcs)), primary_f
 vssmall_types = {"f16": "ncclFloat16", "f32": "ncclFloat32", "bf16": "ncclBfloat16"}
 vssmall_funcs = [fn for fn in primary_funcs if fn[0]=="AllReduce" and fn[1]=="Sum" and fn[2] in vssmall_types
                  and fn[3]=="RING" and fn[4]=="LL"]
-def vssmall_kernel_suffix(fn):
-  return "AllReduce_Sum_%s_RING_LL_VsSmall" % fn[2]
+def vssmall_kernel_suffix(fn, nr):
+  return "AllReduce_Sum_%s_RING_LL_VsSmall%d" % (fn[2], nr)
 
 kernel_funcs = sorted(set(best_kernel(*fn) for fn in primary_funcs))
 # sanity check (conflicting names)
@@ -373,14 +373,17 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
   for fn in vssmall_funcs:
     cudart, _ = required_cuda(*fn)
     if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
-    out("__global__ void ncclDevKernel_%s(ncclDevKernelArgs4K const);\n" % vssmall_kernel_suffix(fn))
+    for nr in (2, 3):
+      out("__global__ void ncclDevKernel_%s(ncclDevKernelArgs4K const);\n" % vssmall_kernel_suffix(fn, nr))
     if cudart != 0: out("#endif\n")
-  out("void* ncclDevKernelVsSmallFor(int datatype) {\n")
+  out("void* ncclDevKernelVsSmallFor(int datatype, int nRanks) {\n")
+  out("  if (nRanks != 2 && nRanks != 3) return nullptr;\n")
   out("  switch (datatype) {\n")
   for fn in vssmall_funcs:
     cudart, _ = required_cuda(*fn)
     if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
-    out("  case %s: return (void*)ncclDevKernel_%s;\n" % (vssmall_types[fn[2]], vssmall_kernel_suffix(fn)))
+    out("  case %s: return nRanks == 2 ? (void*)ncclDevKernel_%s : (void*)ncclDevKernel_%s;\n"
+        % (vssmall_types[fn[2]], vssmall_kernel_suffix(fn, 2), vssmall_kernel_suffix(fn, 3)))
     if cudart != 0: out("#endif\n")
   out("  default: return nullptr;\n  }\n}\n")
 
@@ -518,5 +521,6 @@ for name in name_to_funcs.keys():
       # VRAMShare fork: the small all-reduce kernel of two and three ranks (all_reduce.h, RunWorkBatchVsSmall).
       if fn in vssmall_funcs:
         if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
-        out("DEFINE_ncclDevKernelVsSmall(%s, %s, %d)\n" % (vssmall_kernel_suffix(fn), ty_to_cxx[ty], primary_to_index[fn]))
+        for nr in (2, 3):
+          out("DEFINE_ncclDevKernelVsSmall(%s, %s, %d, %d)\n" % (vssmall_kernel_suffix(fn, nr), ty_to_cxx[ty], primary_to_index[fn], nr))
         if cudart != 0: out("#endif\n")

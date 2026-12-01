@@ -897,7 +897,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
                   workNode->workType == ncclDevWorkTypeColl &&
                   task->count * ncclTypeSize(task->datatype) <= (size_t)comm->vramshareOneMsg &&
                   (plan->vramshareSmall == 0 || plan->vramshareSmallType == (int)task->datatype) &&
-                  ncclDevKernelVsSmallFor(task->datatype) != nullptr;
+                  ncclDevKernelVsSmallFor(task->datatype, comm->nRanks) != nullptr;
       plan->vramshareSmall = (plan->vramshareSmall >= 0 && fits) ? 1 : -1;
       plan->vramshareSmallType = (int)task->datatype;
     }
@@ -2028,7 +2028,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   int nChannels = countOneBits(plan->channelMask);
   void* sym = plan->kernelFn;
   // VRAMShare fork: a plan of small all-reduces runs on the small kernel (scheduleCollTasksToPlan decided).
-  if (plan->vramshareSmall == 1 && !plan->isSymColl) sym = ncclDevKernelVsSmallFor(plan->vramshareSmallType);
+  if (plan->vramshareSmall == 1 && !plan->isSymColl) sym = ncclDevKernelVsSmallFor(plan->vramshareSmallType, comm->nRanks);
   dim3 grid = {(unsigned)nChannels, 1, 1};
   dim3 block = {(unsigned)plan->threadPerBlock, 1, 1};
   int smem = plan->isSymColl ? plan->kernelDynSmem : ncclShmemDynamicSize(comm->cudaArch);
