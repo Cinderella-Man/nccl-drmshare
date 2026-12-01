@@ -594,6 +594,38 @@ void vramshareCudaRelease(VramshareCudaImport* im) {
   *im = VramshareCudaImport{};
 }
 
+// Direct mode's part of the pair check: CUDA device `cudaDev` imports the dma-buf `fd` (another GPU's memory, `size`
+// bytes; the fd stays the caller's) the way a direct connection does, stores into it and releases it. Empty: it
+// works. A pair where it fails goes through host memory instead of failing at its first connection (the import needs
+// VRAMShare's nvidia-drm, NVIDIA_GEM_EXPORT_DMABUF_MEMORY and CUDA's external memory; not every driver has all three).
+// For testing the fallback: NCCL_VRAMSHARE_TEST_NO_IMPORT=<CUDA device> fails it for imports by that device.
+std::string probeCudaImport(int cudaDev, int fd, size_t size) {
+  const char* t = vramshareEnv("NCCL_VRAMSHARE_TEST_NO_IMPORT");
+  if (t && atoi(t) == cudaDev) return "refused by NCCL_VRAMSHARE_TEST_NO_IMPORT";
+  int saved = -1;
+  (void)cudaGetDevice(&saved);
+  if (cudaSetDevice(cudaDev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return "cudaSetDevice failed";
+  }
+  VramshareCudaImport im;
+  std::string why;
+  if (vramshareCudaImport(cudaDev, fd, size, &im, &why) == ncclSuccess) {
+    cudaStream_t st = nullptr;  // its own non-blocking stream: the program's streams may hold work at this point
+    cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    if (e == cudaSuccess) e = cudaMemsetAsync(im.ptr, 0x5a, 4096 < size ? 4096 : size, st);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(st);
+    if (st) (void)cudaStreamDestroy(st);
+    if (e != cudaSuccess) {
+      why = std::string("CUDA's stores into it: ") + cudaGetErrorString(e);
+      (void)cudaGetLastError();
+    }
+    vramshareCudaRelease(&im);
+  }
+  if (saved >= 0) (void)cudaSetDevice(saved);
+  return why;
+}
+
 // The receiver's block in direct mode: [ncclRecvMem][LL][LL128][SIMPLE], as the P2P transport (write mode) lays it out.
 size_t vramshareDirectBlockSize(struct ncclComm* comm) {
   size_t s = sizeof(struct ncclRecvMem);
@@ -1051,9 +1083,11 @@ struct VramsharePair {
   bool done = false, ok = false;
   int order = VRAMSHARE_ORDER_READBACK;
   bool pull = false;          // both receivers fetch their data (the automatic choice)
+  int direct = -1;            // direct mode's CUDA import both ways (vramsharePairDirect): -1 not tried, 0 fails, 1 works
 };
 std::mutex g_pairMu;
 std::map<std::pair<int, int>, VramsharePair> g_pairs;
+const VkDeviceSize VRAMSHARE_PROBE_BYTES_DIRECT = 2 << 20;  // direct mode's import check (vramsharePairDirect)
 
 // The check and the ordering for CUDA devices a and b (either order: both ends of a connection get the same answer).
 VramsharePair vramsharePair(int devA, int devB) {
@@ -1149,6 +1183,48 @@ VramsharePair vramsharePair(int devA, int devB) {
        "ordering %s%s", a, busA, b, busB, check ? "writes and read-backs across checked both ways" : "not checked",
        la.gts, la.width, la.at, lb.gts, lb.width, lb.at, vramshareOrderName(p.order), p.pull ? ", read mode" : "");
   return p;
+}
+
+// Direct mode for CUDA devices a and b in this process: each imports a region of the other's memory with CUDA
+// (probeCudaImport), once per pair. Asked only for communicators in direct mode (vramshareCanConnect).
+bool vramsharePairDirect(int devA, int devB) {
+  int a = devA < devB ? devA : devB, b = devA < devB ? devB : devA;
+  std::lock_guard<std::mutex> lk(g_pairMu);
+  VramsharePair& p = g_pairs[std::make_pair(a, b)];
+  if (p.direct >= 0) return p.direct == 1;
+  p.direct = 0;
+  VramshareGpu* ga = vramshareGpu(a);
+  VramshareGpu* gb = vramshareGpu(b);
+  if (ga == nullptr || gb == nullptr) return false;
+  std::string why;
+  int from = a, to = b;
+  for (int k = 0; k < 2 && why.empty(); k++) {
+    VramshareGpu* owner = k == 0 ? gb : ga;
+    from = k == 0 ? a : b;
+    to = k == 0 ? b : a;
+    VramshareMem m;
+    int fd = -1;
+    VkResult vr = allocExportable(owner, VRAMSHARE_PROBE_BYTES_DIRECT, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, m);
+    if (vr == VK_SUCCESS) vr = exportFd(owner, m, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &fd);
+    if (vr != VK_SUCCESS) {
+      why = "sharing 2 MiB of its memory failed (VkResult " + std::to_string((int)vr) + ")";
+    } else {
+      why = probeCudaImport(from, fd, VRAMSHARE_PROBE_BYTES_DIRECT);
+    }
+    if (fd >= 0) close(fd);
+    if (m.m != VK_NULL_HANDLE) freeMem(owner, m);
+  }
+  if (!why.empty()) {
+    char busF[32] = "?", busT[32] = "?";
+    cudaDeviceGetPCIBusId(busF, sizeof busF, from);
+    cudaDeviceGetPCIBusId(busT, sizeof busT, to);
+    VRAMSHARE_FALLBACK("VRAMShare: CUDA device %d (%s) -> %d (%s): direct mode cannot map the other card's memory: %s. "
+         "This pair goes through host memory instead", from, busF, to, busT, why.c_str());
+    return false;
+  }
+  p.direct = 1;
+  INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: direct mode's CUDA import checked both ways", a, b);
+  return true;
 }
 
 // ------------------------------------------------------------ the pair check across processes (helpers)
@@ -1811,6 +1887,7 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
   }
   for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, VRAMSHARE_TAG + 1, &fdOut[q], sizeof(int)));
   for (int q : peers) NCCLCHECK(bootstrapRecv(bs, q, VRAMSHARE_TAG + 1, &fdIn[q], sizeof(int)));
+  const bool wantDirect = ncclVramshareCommDirect(comm);
   for (int q : peers) {  // writer half
     if (fdIn[q] < 0) {
       if (why[q].empty()) why[q] = "the other process could not share its memory (see its warning)";
@@ -1819,6 +1896,14 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
     if (g == nullptr) {
       close(fdIn[q]);
       continue;
+    }
+    if (wantDirect) {  // direct mode: CUDA must map the other card's memory too, else the pair goes through host memory
+      std::string d = probeCudaImport(comm->cudaDev, fdIn[q], VRAMSHARE_PROBE_BYTES);
+      if (!d.empty()) {
+        if (why[q].empty()) why[q] = "direct mode cannot map its memory: " + d;
+        close(fdIn[q]);
+        continue;
+      }
     }
     std::string w = probeWrite(g, fdIn[q], vramshareProbePattern(comm->commHash, me, q));
     if (w.empty()) wrote[q] = 1;
@@ -1996,6 +2081,8 @@ static ncclResult_t vramshareCanConnect(int* ret, struct ncclComm* comm, struct 
   if (vramshareSameProcess(info1, info2)) {
     if (info1->cudaDev == info2->cudaDev) return ncclSuccess;
     *ret = vramsharePair(info1->cudaDev, info2->cudaDev).ok ? 1 : 0;  // the pair check (once per pair)
+    // direct mode: the pair also needs CUDA's import of the other card's memory, else host memory (SHM) for it
+    if (*ret && ncclVramshareCommDirect(comm) && !vramsharePairDirect(info1->cudaDev, info2->cudaDev)) *ret = 0;
     return ncclSuccess;
   }
   // another process: the collective pair check at init (ncclVramshareInitPairs) decided for both ends
