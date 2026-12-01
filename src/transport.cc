@@ -17,26 +17,26 @@ struct ncclTransport* ncclTransports[NTRANSPORTS] = {
   &shmTransport,
   &netTransport,
   &collNetTransport,
-  &drmshareTransport,  // DRMShare fork: TRANSPORT_DRMSHARE
+  &vramshareTransport,  // VRAMShare fork: TRANSPORT_VRAMSHARE
 };
 
-// DRMShare fork: NCCL_DRMSHARE_CHANNEL_MIX=<d>:<s> sends d of every d+s channels of the large lane card to card
-// (DRMShare) and the other s through host memory (SHM), so both routes carry data at once. Unset: every channel tries
-// DRMShare first.
-struct drmshareMix {
+// VRAMShare fork: NCCL_VRAMSHARE_CHANNEL_MIX=<d>:<s> sends d of every d+s channels of the large lane card to card
+// (VRAMShare) and the other s through host memory (SHM), so both routes carry data at once. Unset: every channel tries
+// VRAMShare first.
+struct vramshareMix {
   int d = 0, s = 0;
-  drmshareMix() {
-    const char* m = ncclGetEnv("NCCL_DRMSHARE_CHANNEL_MIX");
+  vramshareMix() {
+    const char* m = vramshareEnv("NCCL_VRAMSHARE_CHANNEL_MIX");
     if (m && sscanf(m, "%d:%d", &d, &s) == 2 && d >= 0 && s > 0 && d + s > 0) {
-      INFO(NCCL_INIT, "NCCL_DRMSHARE_CHANNEL_MIX=%d:%d: %d of every %d channels of the large lane card to card, %d through "
+      INFO(NCCL_INIT, "NCCL_VRAMSHARE_CHANNEL_MIX=%d:%d: %d of every %d channels of the large lane card to card, %d through "
            "host memory", d, s, d, d + s, s);
     } else {
       d = s = 0;
     }
   }
 };
-static bool drmshareShmChannel(int channelId) {
-  static const drmshareMix mix;
+static bool vramshareShmChannel(int channelId) {
+  static const vramshareMix mix;
   return mix.s > 0 && (channelId % (mix.d + mix.s)) >= mix.d;
 }
 
@@ -47,26 +47,26 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   struct ncclPeerInfo* peerInfo = comm->peerInfo + peer;
   struct ncclConnector* connector = (type == 1) ? comm->channels[channelId].peers[peer]->send + connIndex :
                                                   comm->channels[channelId].peers[peer]->recv + connIndex;
-  // DRMShare fork: a communicator whose transports include DRMShare (the large lane) tries it right after CUDA P2P and
-  // before SHM, so SHM takes only the pairs DRMShare refuses (its pair check: two cards that cannot reach each other).
-  static const int drmshareFirst[NTRANSPORTS] = {TRANSPORT_P2P, TRANSPORT_DRMSHARE, TRANSPORT_SHM, TRANSPORT_NET,
+  // VRAMShare fork: a communicator whose transports include VRAMShare (the large lane) tries it right after CUDA P2P and
+  // before SHM, so SHM takes only the pairs VRAMShare refuses (its pair check: two cards that cannot reach each other).
+  static const int vramshareFirst[NTRANSPORTS] = {TRANSPORT_P2P, TRANSPORT_VRAMSHARE, TRANSPORT_SHM, TRANSPORT_NET,
                                                  TRANSPORT_COLLNET};
-  // DRMShare fork (NCCL_DRMSHARE_OVER_P2P, transport/drmshare.cc): DRMShare before CUDA P2P on the pairs where its
+  // VRAMShare fork (NCCL_VRAMSHARE_OVER_P2P, transport/vramshare.cc): VRAMShare before CUDA P2P on the pairs where its
   // read mode moves large messages faster than P2P's writes; the small lane's companion keeps P2P.
-  static const int drmshareOverP2p[NTRANSPORTS] = {TRANSPORT_DRMSHARE, TRANSPORT_P2P, TRANSPORT_SHM, TRANSPORT_NET,
+  static const int vramshareOverP2p[NTRANSPORTS] = {TRANSPORT_VRAMSHARE, TRANSPORT_P2P, TRANSPORT_SHM, TRANSPORT_NET,
                                                    TRANSPORT_COLLNET};
-  bool drmshareFirstOrder = comm->drmshareTransportMask & (1 << TRANSPORT_DRMSHARE);
-  // NCCL_DRMSHARE_CHANNEL_MIX: the large lane only (the companion's DRMShare is direct mode)
-  bool shmChannel = drmshareFirstOrder && !ncclDrmshareIsSmallLane(comm) && drmshareShmChannel(channelId);
-  const int* order = drmshareFirstOrder ? drmshareFirst : nullptr;
-  if (drmshareFirstOrder && !shmChannel && ncclDrmshareBeforeP2p(comm, myInfo, peerInfo)) {
-    order = drmshareOverP2p;
+  bool vramshareFirstOrder = comm->vramshareTransportMask & (1 << TRANSPORT_VRAMSHARE);
+  // NCCL_VRAMSHARE_CHANNEL_MIX: the large lane only (the companion's VRAMShare is direct mode)
+  bool shmChannel = vramshareFirstOrder && !ncclVramshareIsSmallLane(comm) && vramshareShmChannel(channelId);
+  const int* order = vramshareFirstOrder ? vramshareFirst : nullptr;
+  if (vramshareFirstOrder && !shmChannel && ncclVramshareBeforeP2p(comm, myInfo, peerInfo)) {
+    order = vramshareOverP2p;
     if (channelId == 0 && connIndex == 0 && type == 1) {  // once per pair and direction
       int p2p = 0;
       NCCLCHECK(ncclTransports[TRANSPORT_P2P]->canConnect(&p2p, comm, graph, myInfo, peerInfo));
       if (p2p)
-        INFO(NCCL_INIT, "DRMShare: rank %d -> rank %d: CUDA P2P works too; the large lane tries DRMShare first "
-             "(NCCL_DRMSHARE_OVER_P2P=%s), the small lane takes P2P", myInfo->rank, peerInfo->rank, drmshareOverP2pName());
+        INFO(NCCL_INIT, "VRAMShare: rank %d -> rank %d: CUDA P2P works too; the large lane tries VRAMShare first "
+             "(NCCL_VRAMSHARE_OVER_P2P=%s), the small lane takes P2P", myInfo->rank, peerInfo->rank, vramshareOverP2pName());
     }
   }
   for (int i = 0; i < NTRANSPORTS; i++) {
@@ -74,8 +74,8 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
     struct ncclTransport* transport = ncclTransports[t];
     struct ncclTransportComm* transportComm = type == 1 ? &transport->send : &transport->recv;
     int ret = 0;
-    if (comm->drmshareTransportMask && !(comm->drmshareTransportMask & (1 << t))) continue;  // DRMShare fork
-    if (shmChannel && t == TRANSPORT_DRMSHARE) continue;                                     // DRMShare fork
+    if (comm->vramshareTransportMask && !(comm->vramshareTransportMask & (1 << t))) continue;  // VRAMShare fork
+    if (shmChannel && t == TRANSPORT_VRAMSHARE) continue;                                     // VRAMShare fork
     NCCLCHECK(transport->canConnect(&ret, comm, graph, myInfo, peerInfo));
     if (ret) {
       connector->transportComm = transportComm;

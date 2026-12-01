@@ -15,13 +15,13 @@
 #include "multicast.h"
 #include "nvls_ub.h"
 
-#define NTRANSPORTS 5  // DRMShare fork: + TRANSPORT_DRMSHARE
+#define NTRANSPORTS 5  // VRAMShare fork: + TRANSPORT_VRAMSHARE
 #define TRANSPORT_UNDEFINED -1
 #define TRANSPORT_P2P 0
 #define TRANSPORT_SHM 1
 #define TRANSPORT_NET 2
 #define TRANSPORT_COLLNET 3
-#define TRANSPORT_DRMSHARE 4  // DRMShare fork: Vulkan copy engine into the peer's memory (transport/drmshare.cc)
+#define TRANSPORT_VRAMSHARE 4  // VRAMShare fork: Vulkan copy engine into the peer's memory (transport/vramshare.cc)
 
 #include "proxy.h"
 #include "comm.h"
@@ -31,16 +31,17 @@ extern struct ncclTransport p2pTransport;
 extern struct ncclTransport shmTransport;
 extern struct ncclTransport netTransport;
 extern struct ncclTransport collNetTransport;
-extern struct ncclTransport drmshareTransport;  // DRMShare fork
-ncclResult_t ncclDrmshareInitPairs(struct ncclComm* comm);  // DRMShare fork: the pair check across processes (init)
-int64_t ncclParamDrmshareTransport();                       // DRMShare fork: NCCL_DRMSHARE_TRANSPORT
-// DRMShare fork (NCCL_DRMSHARE_OVER_P2P): the large lane tries DRMShare before CUDA P2P between these two GPUs
-bool ncclDrmshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2);
-int drmshareOverP2pSetting();
-const char* drmshareOverP2pName();
-int drmshareDirectSetting();  // DRMShare fork: NCCL_DRMSHARE_DIRECT (CUDA stores into DRMShare-imported memory)
-bool ncclDrmshareIsSmallLane(const struct ncclComm* comm);  // DRMShare fork: the NCCL_DRMSHARE_SPLIT_BYTES companion
-bool ncclDrmshareCommDirect(const struct ncclComm* comm);   // DRMShare fork: direct mode for this communicator
+extern struct ncclTransport vramshareTransport;  // VRAMShare fork
+ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm);  // VRAMShare fork: the pair check across processes (init)
+int64_t ncclParamVramshareTransport();
+const char* vramshareEnv(const char* name);  // DRMShare fork: NCCL_VRAMSHARE_<x>, else the old NCCL_DRMSHARE_<x>                       // VRAMShare fork: NCCL_VRAMSHARE_TRANSPORT
+// VRAMShare fork (NCCL_VRAMSHARE_OVER_P2P): the large lane tries VRAMShare before CUDA P2P between these two GPUs
+bool ncclVramshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2);
+int vramshareOverP2pSetting();
+const char* vramshareOverP2pName();
+int vramshareDirectSetting();  // VRAMShare fork: NCCL_VRAMSHARE_DIRECT (CUDA stores into VRAMShare-imported memory)
+bool ncclVramshareIsSmallLane(const struct ncclComm* comm);  // VRAMShare fork: the NCCL_VRAMSHARE_SPLIT_BYTES companion
+bool ncclVramshareCommDirect(const struct ncclComm* comm);   // VRAMShare fork: direct mode for this communicator
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations
@@ -85,10 +86,10 @@ struct ncclPeerInfo {
   uint32_t gitVersionHash;
   bool cuMemHostSupport;
   uint32_t cftUnicastCliqueId;
-  int drmshare;  // DRMShare fork: this rank runs the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1)
-  int64_t drmshareBuffSize;  // DRMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
-  int drmshareOverP2p;  // DRMShare fork: NCCL_DRMSHARE_OVER_P2P on this rank (-1 auto, 0, 1)
-  int drmshareDirect;   // DRMShare fork: NCCL_DRMSHARE_DIRECT on this rank (both ends of a connection must have it)
+  int vramshare;  // VRAMShare fork: this rank runs the VRAMShare transport (NCCL_VRAMSHARE_TRANSPORT=1)
+  int64_t vramshareBuffSize;  // VRAMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
+  int vramshareOverP2p;  // VRAMShare fork: NCCL_VRAMSHARE_OVER_P2P on this rank (-1 auto, 0, 1)
+  int vramshareDirect;   // VRAMShare fork: NCCL_VRAMSHARE_DIRECT on this rank (both ends of a connection must have it)
   uint32_t cftMulticastCliqueId;
 };
 

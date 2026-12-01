@@ -862,17 +862,17 @@ struct ncclComm {
   int isAllNvlink;
   bool isAllDirectP2p; // Subject to NCCL_P2P_LEVEL (for local ranks only).
   bool isAllCudaP2p; // Raw CUDA capability (for local ranks only).
-  // DRMShare fork (NCCL_DRMSHARE_SPLIT_BYTES): the transports this communicator may use (one bit per TRANSPORT_*,
-  // 0 = all), and the companion communicator that takes the all-reduces smaller than drmshareSplitBytes.
-  int drmshareTransportMask;
-  struct ncclComm* drmshareSmall;
-  size_t drmshareSplitBytes;
-  // DRMShare fork: per peer rank, 1 where the pair check passed between this rank's GPU and that rank's, driven by
-  // another process on this host (ncclDrmshareInitPairs, at init); NULL when there is no such peer or the transport is off.
-  int8_t* drmsharePairs;
-  // DRMShare fork (NCCL_DRMSHARE_AUTO_PULL=1): read or write mode for every DRMShare connection of this communicator on
-  // this host, 0 = not decided yet, 1 = write mode, 2 = read mode (drmshareReadMode in transport/drmshare.cc).
-  int8_t drmshareReadMode;
+  // VRAMShare fork (NCCL_VRAMSHARE_SPLIT_BYTES): the transports this communicator may use (one bit per TRANSPORT_*,
+  // 0 = all), and the companion communicator that takes the all-reduces smaller than vramshareSplitBytes.
+  int vramshareTransportMask;
+  struct ncclComm* vramshareSmall;
+  size_t vramshareSplitBytes;
+  // VRAMShare fork: per peer rank, 1 where the pair check passed between this rank's GPU and that rank's, driven by
+  // another process on this host (ncclVramshareInitPairs, at init); NULL when there is no such peer or the transport is off.
+  int8_t* vramsharePairs;
+  // VRAMShare fork (NCCL_VRAMSHARE_AUTO_PULL=1): read or write mode for every VRAMShare connection of this communicator on
+  // this host, 0 = not decided yet, 1 = write mode, 2 = read mode (vramshareReadMode in transport/vramshare.cc).
+  int8_t vramshareReadMode;
   bool isAllDirectNvlink; // All GPUs are directly connected to each other through NVLink.
   int symmetricSupport;
   int gpuCftSupport;

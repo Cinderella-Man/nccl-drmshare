@@ -171,14 +171,14 @@ ncclResult_t ncclGroupStart() {
   return ret;
 }
 
-ncclResult_t ncclDrmshareFinish();  // DRMShare fork (init.cc): companions for the communicators this group created
+ncclResult_t ncclVramshareFinish();  // VRAMShare fork (init.cc): companions for the communicators this group created
 
 NCCL_API(ncclResult_t, ncclGroupEnd);
 ncclResult_t ncclGroupEnd() {
   ncclResult_t ret = ncclSuccess;
   NCCL_NVTX3_FUNC_RANGE;
   NCCLCHECKGOTO(ncclGroupEndInternal(), ret, exit);
-  NCCLCHECKGOTO(ncclDrmshareFinish(), ret, exit);  // DRMShare fork
+  NCCLCHECKGOTO(ncclVramshareFinish(), ret, exit);  // VRAMShare fork
   TRACE_CALL("ncclGroupEnd()");
 exit:
   return ret;

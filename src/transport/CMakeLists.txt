@@ -13,7 +13,7 @@ set(TRANSPORT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/net_socket.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/net_socket/common.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/p2p.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/drmshare.cc  # DRMShare fork
+    ${CMAKE_CURRENT_SOURCE_DIR}/vramshare.cc  # VRAMShare fork
     ${CMAKE_CURRENT_SOURCE_DIR}/net.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/coll_net.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/shm.cc

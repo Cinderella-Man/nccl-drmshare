@@ -334,7 +334,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   free(comm->connectRecv);
 
   free(comm->peerInfo);
-  free(comm->drmsharePairs);  // DRMShare fork
+  free(comm->vramsharePairs);  // VRAMShare fork
   if (comm->topo) ncclTopoFree(comm->topo);
   if (comm->nodeRanks) {
     for (int n = 0; n < comm->nNodes; n++) free(comm->nodeRanks[n].localRankToRank);
@@ -926,16 +926,16 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->shmDev = statbuf.st_dev;
 #endif
   info->busId = comm->busId;
-  info->drmshare = ncclParamDrmshareTransport() ? 1 : 0;  // DRMShare fork: who may take part in the pair check
-  info->drmshareOverP2p = drmshareOverP2pSetting();  // DRMShare fork: both ends of a pair must agree (transport.cc)
-  info->drmshareDirect = info->drmshare && drmshareDirectSetting() ? 1 : 0;  // DRMShare fork: both ends must agree
-  {  // DRMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
-    const char* bs = ncclGetEnv("NCCL_DRMSHARE_BUFFSIZE");
-    // direct mode (NCCL_DRMSHARE_DIRECT=1): kernel stores like CUDA P2P, NCCL's own sizes unless asked
-    // (with NCCL_DRMSHARE_SPLIT_BYTES the large lane keeps the copy engines, and their 16 MiB)
+  info->vramshare = ncclParamVramshareTransport() ? 1 : 0;  // VRAMShare fork: who may take part in the pair check
+  info->vramshareOverP2p = vramshareOverP2pSetting();  // VRAMShare fork: both ends of a pair must agree (transport.cc)
+  info->vramshareDirect = info->vramshare && vramshareDirectSetting() ? 1 : 0;  // VRAMShare fork: both ends must agree
+  {  // VRAMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
+    const char* bs = vramshareEnv("NCCL_VRAMSHARE_BUFFSIZE");
+    // direct mode (NCCL_VRAMSHARE_DIRECT=1): kernel stores like CUDA P2P, NCCL's own sizes unless asked
+    // (with NCCL_VRAMSHARE_SPLIT_BYTES the large lane keeps the copy engines, and their 16 MiB)
     long long v = bs ? strtoll(bs, NULL, 0)
-                     : (drmshareDirectSetting() && ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") == NULL) ? 0 : (16LL << 20);
-    info->drmshareBuffSize = (info->drmshare && ncclGetEnv("NCCL_BUFFSIZE") == NULL && v > 0 && v <= (1LL << 30)) ? v : 0;
+                     : (vramshareDirectSetting() && vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == NULL) ? 0 : (16LL << 20);
+    info->vramshareBuffSize = (info->vramshare && ncclGetEnv("NCCL_BUFFSIZE") == NULL && v > 0 && v <= (1LL << 30)) ? v : 0;
   }
   CUCHECK(cuDeviceGetUuid((CUuuid*)&info->gpuUuid, currentDev));
 
@@ -1040,26 +1040,26 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     comm->buffSizes[p] = envs[p] != -2 ? envs[p] : defaults[p];
   }
-  // DRMShare fork: the large lane's copy engine moves NCCL's Simple steps faster in bigger pieces. With
-  // NCCL_DRMSHARE_TRANSPORT=1 and no NCCL_BUFFSIZE, every communicator but the small lane's companion gets
-  // NCCL_DRMSHARE_BUFFSIZE (default 16 MiB: 2 MiB steps, +4-10 % at 64-256 MiB on three RTX 3090s, and level with CUDA
+  // VRAMShare fork: the large lane's copy engine moves NCCL's Simple steps faster in bigger pieces. With
+  // NCCL_VRAMSHARE_TRANSPORT=1 and no NCCL_BUFFSIZE, every communicator but the small lane's companion gets
+  // NCCL_VRAMSHARE_BUFFSIZE (default 16 MiB: 2 MiB steps, +4-10 % at 64-256 MiB on three RTX 3090s, and level with CUDA
   // P2P through a chipset slot; 0 keeps NCCL's 4 MiB). Stock NCCL through host memory gains nothing from it.
   // Both ends of every connection must use the same size (a rank with 4 MiB next to one with 16 MiB overruns the shared
   // buffers: an illegal memory access), so the size changes only when every rank asks for the same one (all-gathered
-  // peer info, ncclPeerInfo::drmshareBuffSize); otherwise every rank keeps NCCL's.
+  // peer info, ncclPeerInfo::vramshareBuffSize); otherwise every rank keeps NCCL's.
   if (envs[NCCL_PROTO_SIMPLE] == -2 && comm->peerInfo) {
     // the small lane's companion keeps NCCL's size, unless it shares its parent's resources (splitShare: the same proxy)
-    bool small = comm->config.commName && strcmp(comm->config.commName, "drmshare-small") == 0 &&
+    bool small = comm->config.commName && strcmp(comm->config.commName, "vramshare-small") == 0 &&
                  !(comm->sharedRes && comm->sharedRes->owner != comm);
-    int64_t v = comm->peerInfo[0].drmshareBuffSize;
+    int64_t v = comm->peerInfo[0].vramshareBuffSize;
     for (int r = 1; r < comm->nRanks && v > 0; r++)
-      if (comm->peerInfo[r].drmshareBuffSize != v) v = 0;
+      if (comm->peerInfo[r].vramshareBuffSize != v) v = 0;
     if (!small && v > 0) {
       comm->buffSizes[NCCL_PROTO_SIMPLE] = (int)v;
-      INFO(NCCL_INIT, "DRMShare: Simple buffer %lld bytes for this communicator (NCCL_DRMSHARE_BUFFSIZE)", (long long)v);
-    } else if (!small && comm->peerInfo[comm->rank].drmshareBuffSize > 0) {
-      INFO(NCCL_INIT, "DRMShare: not every rank asks for the same Simple buffer (NCCL_DRMSHARE_TRANSPORT / "
-           "NCCL_DRMSHARE_BUFFSIZE differ): NCCL's size for this communicator");
+      INFO(NCCL_INIT, "VRAMShare: Simple buffer %lld bytes for this communicator (NCCL_VRAMSHARE_BUFFSIZE)", (long long)v);
+    } else if (!small && comm->peerInfo[comm->rank].vramshareBuffSize > 0) {
+      INFO(NCCL_INIT, "VRAMShare: not every rank asks for the same Simple buffer (NCCL_VRAMSHARE_TRANSPORT / "
+           "NCCL_VRAMSHARE_BUFFSIZE differ): NCCL's size for this communicator");
     }
   }
 
@@ -1250,21 +1250,21 @@ cleanup:
   return ret;
 }
 
-// DRMShare fork (NCCL_DRMSHARE_SPLIT_BYTES): the transports a communicator may use. The small lane's companion
-// ("drmshare-small"): P2P and SHM. The large lane: P2P, DRMShare, then SHM for the pairs DRMShare refuses
-// (NCCL_DRMSHARE_TRANSPORT=1) or the network (a net plugin, without it). Decided from every rank's setting
+// VRAMShare fork (NCCL_VRAMSHARE_SPLIT_BYTES): the transports a communicator may use. The small lane's companion
+// ("vramshare-small"): P2P and SHM. The large lane: P2P, VRAMShare, then SHM for the pairs VRAMShare refuses
+// (NCCL_VRAMSHARE_TRANSPORT=1) or the network (a net plugin, without it). Decided from every rank's setting
 // (all-gathered peer info) so that both ends of a connection try the same transports; mixed: NCCL's own transports.
 // Set during init, before any connection (without NCCL_RUNTIME_CONNECT the rings connect inside init), and again by
-// ncclDrmshareFinish.
-static int drmshareLaneMask(struct ncclComm* comm, int* withDrmOut) {
+// ncclVramshareFinish.
+static int vramshareLaneMask(struct ncclComm* comm, int* withDrmOut) {
   int withDrm = 0, n = comm->nRanks;
-  for (int r = 0; r < n; r++) withDrm += comm->peerInfo[r].drmshare ? 1 : 0;
+  for (int r = 0; r < n; r++) withDrm += comm->peerInfo[r].vramshare ? 1 : 0;
   if (withDrmOut) *withDrmOut = withDrm;
-  if (ncclDrmshareIsSmallLane(comm))  // with NCCL_DRMSHARE_DIRECT=1 on every rank: DRMShare direct before SHM
-    return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM) | (ncclDrmshareCommDirect(comm) ? (1 << TRANSPORT_DRMSHARE) : 0);
-  if (withDrm == n) return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_DRMSHARE) | (1 << TRANSPORT_SHM);
-  if (withDrm == 0) return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_DRMSHARE);
-  return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_DRMSHARE);
+  if (ncclVramshareIsSmallLane(comm))  // with NCCL_VRAMSHARE_DIRECT=1 on every rank: VRAMShare direct before SHM
+    return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_SHM) | (ncclVramshareCommDirect(comm) ? (1 << TRANSPORT_VRAMSHARE) : 0);
+  if (withDrm == n) return (1 << TRANSPORT_P2P) | (1 << TRANSPORT_VRAMSHARE) | (1 << TRANSPORT_SHM);
+  if (withDrm == 0) return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_SHM) & ~(1 << TRANSPORT_VRAMSHARE);
+  return ((1 << NTRANSPORTS) - 1) & ~(1 << TRANSPORT_VRAMSHARE);
 }
 
 static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* parent,
@@ -1903,17 +1903,17 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     NCCLCHECKGOTO(ncclProxyCreate(comm), ret, fail);
   }
   NCCLCHECKGOTO(ncclCalloc(&comm->gproxyConn, comm->nRanks), ret, fail);
-  // DRMShare fork: the pair check for GPUs driven by other processes (collective; proxy calls work from here on)
-  NCCLCHECKGOTO(ncclDrmshareInitPairs(comm), ret, fail);
-  // DRMShare fork: the two lanes' transports before any connection (the rings connect below without runtime connect)
-  if (ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") != NULL) {
-    comm->drmshareTransportMask = drmshareLaneMask(comm, NULL);
+  // VRAMShare fork: the pair check for GPUs driven by other processes (collective; proxy calls work from here on)
+  NCCLCHECKGOTO(ncclVramshareInitPairs(comm), ret, fail);
+  // VRAMShare fork: the two lanes' transports before any connection (the rings connect below without runtime connect)
+  if (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL) {
+    comm->vramshareTransportMask = vramshareLaneMask(comm, NULL);
   } else {
-    // direct mode on every rank (NCCL_DRMSHARE_DIRECT=1): DRMShare carries every protocol, so no companion is needed;
-    // the communicator tries P2P, then DRMShare, then SHM for the pairs DRMShare refuses
+    // direct mode on every rank (NCCL_VRAMSHARE_DIRECT=1): VRAMShare carries every protocol, so no companion is needed;
+    // the communicator tries P2P, then VRAMShare, then SHM for the pairs VRAMShare refuses
     bool allDirect = true;
-    for (int r = 0; r < comm->nRanks; r++) allDirect = allDirect && comm->peerInfo[r].drmshareDirect;
-    if (allDirect) comm->drmshareTransportMask = drmshareLaneMask(comm, NULL);
+    for (int r = 0; r < comm->nRanks; r++) allDirect = allDirect && comm->peerInfo[r].vramshareDirect;
+    if (allDirect) comm->vramshareTransportMask = vramshareLaneMask(comm, NULL);
   }
 
   if (ncclParamRasDiagnostics() && comm->rank == 0) ncclRunRasDiagnostics(comm);
@@ -3035,31 +3035,31 @@ static void ncclCommInitJobFree(void* _job) {
   delete job;
 }
 
-// DRMShare fork: with NCCL_DRMSHARE_SPLIT_BYTES=<bytes>, every communicator gets a companion split off it (same ranks)
+// VRAMShare fork: with NCCL_VRAMSHARE_SPLIT_BYTES=<bytes>, every communicator gets a companion split off it (same ranks)
 // once the outermost group that created it has ended: the companion may use only P2P and SHM, the communicator itself
-// P2P and the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1; SHM only for pairs the transport refuses) or everything
+// P2P and the VRAMShare transport (NCCL_VRAMSHARE_TRANSPORT=1; SHM only for pairs the transport refuses) or everything
 // but SHM (so between local GPUs it takes the network: a net plugin), and
 // ncclAllReduce sends collectives below that size to the companion. Covers ncclCommInitAll, ncclCommInitRank inside a
 // group (one process, several GPUs) and ncclCommInitRank alone (one GPU per process: every rank splits, collectively).
 // Transports connect at the first collective (runtime connect), after the masks are set here.
 #include <vector>
 ncclResult_t ncclTuningExpandId(int tuningId, int* algo, int* proto, int* symKernelId, int* ceMethodId);  // tuning_int.h
-static thread_local std::vector<ncclComm_t> drmsharePending;
-static thread_local int drmshareInternal = 0;
-static void drmshareNote(ncclComm_t comm) {
-  if (drmshareInternal || comm == NULL || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") == NULL) return;
-  drmsharePending.push_back(comm);
+static thread_local std::vector<ncclComm_t> vramsharePending;
+static thread_local int vramshareInternal = 0;
+static void vramshareNote(ncclComm_t comm) {
+  if (vramshareInternal || comm == NULL || vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == NULL) return;
+  vramsharePending.push_back(comm);
 }
-ncclResult_t ncclDrmshareFinish() {
-  if (drmshareInternal || ncclGroupDepth != 0 || drmsharePending.empty()) return ncclSuccess;
+ncclResult_t ncclVramshareFinish() {
+  if (vramshareInternal || ncclGroupDepth != 0 || vramsharePending.empty()) return ncclSuccess;
   std::vector<ncclComm_t> comms;
-  comms.swap(drmsharePending);
-  const char* s = ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES");
+  comms.swap(vramsharePending);
+  const char* s = vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES");
   if (s == NULL) return ncclSuccess;
   size_t split = strtoull(s, NULL, 0);
   for (ncclComm_t c : comms) {
     if (c->initState != ncclSuccess || c->nRanks < 2 || !c->config.blocking) {
-      INFO(NCCL_INIT, "NCCL_DRMSHARE_SPLIT_BYTES: no companion (init state %d, %d ranks, blocking %d)", (int)c->initState,
+      INFO(NCCL_INIT, "NCCL_VRAMSHARE_SPLIT_BYTES: no companion (init state %d, %d ranks, blocking %d)", (int)c->initState,
            c->nRanks, c->config.blocking);
       return ncclSuccess;
     }
@@ -3074,7 +3074,7 @@ ncclResult_t ncclDrmshareFinish() {
     savedShare[i] = comms[i]->config.splitShare;
     comms[i]->config.splitShare = 0;
   }
-  drmshareInternal = 1;
+  vramshareInternal = 1;
   ncclResult_t r = ncclGroupStartInternal();
   for (size_t i = 0; r == ncclSuccess && i < comms.size(); i++) {
     // the parent's settings, named so that init gives it the small lane's transports and NCCL's buffer sizes
@@ -3082,37 +3082,37 @@ ncclResult_t ncclDrmshareFinish() {
     cfg.size = init.size;  // the stored config lacks what ncclParseCommConfig checks
     cfg.magic = init.magic;
     cfg.version = init.version;
-    cfg.commName = "drmshare-small";
+    cfg.commName = "vramshare-small";
     cfg.splitShare = 0;
     r = ncclCommSplit(comms[i], 0, comms[i]->rank, &small[i], &cfg);
   }
   ncclResult_t r2 = ncclGroupEndInternal();
-  drmshareInternal = 0;
+  vramshareInternal = 0;
   for (size_t i = 0; i < comms.size(); i++) comms[i]->config.splitShare = savedShare[i];
   if (r == ncclSuccess) r = r2;
   if (r != ncclSuccess) {
-    WARN("NCCL_DRMSHARE_SPLIT_BYTES: splitting the companion communicators failed (%d)", (int)r);
+    WARN("NCCL_VRAMSHARE_SPLIT_BYTES: splitting the companion communicators failed (%d)", (int)r);
     return r;
   }
   for (size_t i = 0; i < comms.size(); i++) {
-    // large lane: the DRMShare transport (NCCL_DRMSHARE_TRANSPORT=1; SHM only for the pairs it refuses, tried after it:
+    // large lane: the VRAMShare transport (NCCL_VRAMSHARE_TRANSPORT=1; SHM only for the pairs it refuses, tried after it:
     // transport.cc) or the network (a net plugin); small lane: SHM. Decided from every rank's setting (all-gathered
     // peer info), so that both ends of a connection try the same transports: a rank without the transport next to
     // ranks with it would otherwise look for the network while its peers take SHM ("No transport found"). Mixed: the
     // large lane uses NCCL's own transports on every rank.
     int withDrm = 0, n = comms[i]->nRanks;
-    comms[i]->drmshareTransportMask = drmshareLaneMask(comms[i], &withDrm);
+    comms[i]->vramshareTransportMask = vramshareLaneMask(comms[i], &withDrm);
     if (withDrm != 0 && withDrm != n && comms[i]->rank == 0)
-      WARN("NCCL_DRMSHARE_TRANSPORT is set on %d of %d ranks: the large lane uses NCCL's own transports (set it on every "
+      WARN("NCCL_VRAMSHARE_TRANSPORT is set on %d of %d ranks: the large lane uses NCCL's own transports (set it on every "
            "rank)", withDrm, n);
-    small[i]->drmshareTransportMask = drmshareLaneMask(small[i], NULL);  // also set at its init when named
-    comms[i]->drmshareSmall = small[i];
-    comms[i]->drmshareSplitBytes = split;
+    small[i]->vramshareTransportMask = vramshareLaneMask(small[i], NULL);  // also set at its init when named
+    comms[i]->vramshareSmall = small[i];
+    comms[i]->vramshareSplitBytes = split;
     // The network lane carries NCCL's Simple protocol only: LL and LL128 rely on flags written together with the data,
-    // and a copy engine (the DRMShare plugin's Vulkan copies) does not keep that order; llama.cpp's generation hung
+    // and a copy engine (the VRAMShare plugin's Vulkan copies) does not keep that order; llama.cpp's generation hung
     // on them (2026-11-26). Small collectives go through the companion, which keeps LL / LL128.
-    // NCCL_DRMSHARE_NET_SIMPLE=0 keeps them on the network lane too. The tuning reads these switches per collective.
-    const char* simple = ncclGetEnv("NCCL_DRMSHARE_NET_SIMPLE");
+    // NCCL_VRAMSHARE_NET_SIMPLE=0 keeps them on the network lane too. The tuning reads these switches per collective.
+    const char* simple = vramshareEnv("NCCL_VRAMSHARE_NET_SIMPLE");
     if (simple == NULL || atoi(simple) != 0) {
       for (int t = 0; t < NCCL_TUNING_COUNT; t++) {
         int algo = -1, proto = -1;
@@ -3122,10 +3122,10 @@ ncclResult_t ncclDrmshareFinish() {
       }
     }
   }
-  INFO(NCCL_INIT, "NCCL_DRMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); calls below go through %s, from there through the "
+  INFO(NCCL_INIT, "NCCL_VRAMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); calls below go through %s, from there through the "
        "large lane", split, comms.size(),
-       comms.empty() || !ncclDrmshareCommDirect(small[0]) ? "shared memory (or CUDA P2P)"
-                                                          : "DRMShare direct mode (or CUDA P2P; shared memory for refused pairs)");
+       comms.empty() || !ncclVramshareCommDirect(small[0]) ? "shared memory (or CUDA P2P)"
+                                                          : "VRAMShare direct mode (or CUDA P2P; shared memory for refused pairs)");
   return ncclSuccess;
 }
 
@@ -3173,7 +3173,7 @@ static ncclResult_t ncclCommInitRankDev(ncclComm_t* newcomm, int nranks, int nId
   /* start with ncclInProgress and will be changed to ncclSuccess if init succeeds. */
   comm->initState = ncclInProgress;
   *newcomm = comm;
-  drmshareNote(comm);  // DRMShare fork
+  vramshareNote(comm);  // VRAMShare fork
 
   NEW_NOTHROW_GOTO(job, ncclCommInitRankAsyncJob, res, fail);
   job->nId = nId;
@@ -3247,7 +3247,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t* newcomm, int nranks, ncclUniqueId comm
 exit:
   ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
-  if (ret == ncclSuccess) NCCLCHECK(ncclDrmshareFinish());  // DRMShare fork
+  if (ret == ncclSuccess) NCCLCHECK(ncclVramshareFinish());  // VRAMShare fork
   return ret;
 fail:
   goto exit;
@@ -3309,7 +3309,7 @@ ncclResult_t ncclCommInitAll(ncclComm_t* comms, int ndev, const int* devlist) {
   NCCLCHECKGOTO(ncclGroupEndInternal(), ret, fail);
 
   NVTX3_RANGE_ADD_PAYLOAD(CommInitAll, NcclNvtxParamsCommInitAllSchema, NVTX3_PAYLOAD(comms[0]->commHash, ndev));
-  NCCLCHECKGOTO(ncclDrmshareFinish(), ret, fail);  // DRMShare fork
+  NCCLCHECKGOTO(ncclVramshareFinish(), ret, fail);  // VRAMShare fork
 
 exit:
   (void)cudaSetDevice(oldDev);
@@ -3361,7 +3361,7 @@ exit:
     NVTX3_RANGE_ADD_PAYLOAD(CommInitRankConfig, NcclNvtxParamsCommInitRankSchema,
                             NVTX3_PAYLOAD((*newcomm)->commHash, nranks, myrank, cudaDev));
   }
-  if (ret == ncclSuccess) NCCLCHECK(ncclDrmshareFinish());  // DRMShare fork
+  if (ret == ncclSuccess) NCCLCHECK(ncclVramshareFinish());  // VRAMShare fork
   return ret;
 fail:
   if (newcomm && *newcomm && !(*newcomm)->config.blocking) (void)ncclCommSetAsyncError(*newcomm, ret);
@@ -3392,7 +3392,7 @@ ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks, int myran
 exit:
   ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
-  if (ret == ncclSuccess) NCCLCHECK(ncclDrmshareFinish());  // DRMShare fork (it noted the communicator, never finished it)
+  if (ret == ncclSuccess) NCCLCHECK(ncclVramshareFinish());  // VRAMShare fork (it noted the communicator, never finished it)
   if (newcomm && *newcomm) {
     if (!(*newcomm)->config.blocking) {
       (void)ncclCommGetAsyncError(*newcomm, &ret);
@@ -3492,7 +3492,7 @@ static ncclResult_t commCleanup(ncclComm_t comm) {
 NCCL_API(ncclResult_t, ncclCommFinalize, ncclComm_t comm);
 ncclResult_t ncclCommFinalize(ncclComm_t comm) {
   NVTX3_RANGE(NcclNvtxParamsCommFinalize);
-  if (comm && comm->drmshareSmall) NCCLCHECK(ncclCommFinalize(comm->drmshareSmall));  // DRMShare fork
+  if (comm && comm->vramshareSmall) NCCLCHECK(ncclCommFinalize(comm->vramshareSmall));  // VRAMShare fork
 
   ncclResult_t ret = ncclSuccess;
   struct ncclCommFinalizeAsyncJob* job = NULL;
@@ -3623,9 +3623,9 @@ ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     NCCL_NVTX3_FUNC_RANGE;
     return ncclSuccess;
   }
-  if (comm->drmshareSmall) {  // DRMShare fork
-    ncclComm_t small = comm->drmshareSmall;
-    comm->drmshareSmall = NULL;
+  if (comm->vramshareSmall) {  // VRAMShare fork
+    ncclComm_t small = comm->vramshareSmall;
+    comm->vramshareSmall = NULL;
     NCCLCHECK(ncclCommDestroy(small));
   }
 
@@ -3787,9 +3787,9 @@ ncclResult_t ncclCommAbort(ncclComm_t comm) {
   if (comm == NULL) {
     return ncclSuccess;
   }
-  if (comm->drmshareSmall) {  // DRMShare fork
-    ncclComm_t small = comm->drmshareSmall;
-    comm->drmshareSmall = NULL;
+  if (comm->vramshareSmall) {  // VRAMShare fork
+    ncclComm_t small = comm->vramshareSmall;
+    comm->vramshareSmall = NULL;
     (void)ncclCommAbort(small);
   }
 
@@ -3993,9 +3993,9 @@ ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeR
 exit:
   (void)ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
-  if (res == ncclSuccess && newcomm && *newcomm) {  // DRMShare fork: shrunk communicators get the lanes too
-    drmshareNote(*newcomm);
-    NCCLCHECK(ncclDrmshareFinish());
+  if (res == ncclSuccess && newcomm && *newcomm) {  // VRAMShare fork: shrunk communicators get the lanes too
+    vramshareNote(*newcomm);
+    NCCLCHECK(ncclVramshareFinish());
   }
 
   if (newcomm && *newcomm) {
@@ -4178,9 +4178,9 @@ exit:
   }
   (void)ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
-  if (res == ncclSuccess && *newcomm) {  // DRMShare fork: grown communicators get the lanes too
-    drmshareNote(*newcomm);
-    NCCLCHECK(ncclDrmshareFinish());
+  if (res == ncclSuccess && *newcomm) {  // VRAMShare fork: grown communicators get the lanes too
+    vramshareNote(*newcomm);
+    NCCLCHECK(ncclVramshareFinish());
   }
   return res;
 
@@ -4218,9 +4218,9 @@ ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t* newc
 exit:
   (void)ncclGroupErrCheck(res);
   NCCLCHECK(ncclGroupEndInternal());
-  if (res == ncclSuccess && newcomm && *newcomm) {  // DRMShare fork: split communicators get the lanes too
-    drmshareNote(*newcomm);
-    NCCLCHECK(ncclDrmshareFinish());
+  if (res == ncclSuccess && newcomm && *newcomm) {  // VRAMShare fork: split communicators get the lanes too
+    vramshareNote(*newcomm);
+    NCCLCHECK(ncclVramshareFinish());
   }
 
   if (newcomm && *newcomm) {
