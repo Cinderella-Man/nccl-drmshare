@@ -123,9 +123,9 @@ int vramshareDirectSetting() {
 
 // NCCL_VRAMSHARE_ONE_MSG: a two-rank all-reduce on the LL protocol sends its input in one message and reduces what
 // arrives, instead of the ring's two messages one after the other, for parts of up to this many bytes per channel.
-// Unset or 1: 4 KiB. Measured 2026-12-01: two RTX 3090s about
-// 1 us less per call up to 512 B (-12 to -16 %) over CUDA P2P, host memory and VRAMShare direct; Tesla V100 + RTX 3090
-// and RTX 2060 + V100 on x4 Gen3 links -17 to -29 % up to 512 B, -9 to -14 % at 4 KiB; at 8 KiB per channel mixed
+// Unset or 1: 4 KiB. Measured 2026-12-01: two RTX 3090s about 1 us less per call up to 512 B (-7 to -18 %) over
+// CUDA P2P, host memory and VRAMShare direct; Tesla V100 + RTX 3090 and RTX 2060 + V100 on x4 Gen3 links -8 to -29 %
+// up to 512 B, -2 to -15 % at 2 to 4 KiB; at 8 KiB per channel mixed
 // (-10 % to +8 % over host memory), from 16 KiB per channel a loss (up to +10 % over host memory). 0: off; any other
 // value: that limit. Any transport (P2P, SHM, VRAMShare).
 int vramshareOneMsgSetting() {

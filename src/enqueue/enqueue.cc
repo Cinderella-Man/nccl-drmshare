@@ -1732,6 +1732,16 @@ static bool vramshareFastOrder() {
   return v == 1;
 }
 
+#if CUDART_VERSION >= 12000
+// cudaStreamGetId; on failure (a driver without it) the error is cleared, so the program does not find it later as
+// its own in cudaGetLastError, and the caller takes NCCL's own order.
+static bool vramshareStreamId(cudaStream_t s, unsigned long long* id) {
+  if (cudaStreamGetId(s, id) == cudaSuccess) return true;
+  (void)cudaGetLastError();
+  return false;
+}
+#endif
+
 static ncclResult_t getImplicitOrder(enum ncclImplicitOrder* mode, struct ncclComm* comm, bool capturing,
                                      int driver = -1) {
   if (comm->config.launchOrderImplicit == 1) {
@@ -1865,7 +1875,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       unsigned long long id = 0;
       if (!capturing && dss->lagPending && planner->streams->next == nullptr && comm->config.launchOrderImplicit != 1 &&
           !COMPILER_ATOMIC_LOAD(&dss->everCaptured, std::memory_order_relaxed) &&
-          cudaStreamGetId(launchStream, &id) == cudaSuccess) {
+          vramshareStreamId(launchStream, &id)) {
         planner->vramshareStreamId = id;  // ncclLaunchFinish asks the same of the same stream
         planner->vramshareStreamIdValid = true;
         keepLag = id == dss->lagStreamId;
@@ -2166,7 +2176,7 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
           comm->config.launchOrderImplicit != 1 &&
           !COMPILER_ATOMIC_LOAD(&dss->everCaptured, std::memory_order_relaxed) &&
           !(comm->workFifoProduced - comm->workFifoProducedLastRecorded > comm->workFifoBytes / 8) &&
-          (idKnown || cudaStreamGetId(launchStream, &id) == cudaSuccess)) {
+          (idKnown || vramshareStreamId(launchStream, &id))) {
         CUDACHECK(cudaEventRecord(dss->lagEvent, launchStream));
         dss->lagPending = true;
         dss->lagStreamId = id;
