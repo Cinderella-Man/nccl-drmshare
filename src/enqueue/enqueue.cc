@@ -1721,6 +1721,17 @@ static bool ncclGraphStreamOrderingSerialize(struct ncclComm* comm) {
 }
 } // namespace
 
+// VRAMShare fork: NCCL_VRAMSHARE_FAST_ORDER (default 1): launches that follow each other on one user stream skip the
+// device stream's two waits (see struct ncclStrongStream in strongstream.h). 0: NCCL's own order every time.
+static bool vramshareFastOrder() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_FAST_ORDER");
+    v = (e && atoi(e) == 0) ? 0 : 1;
+  }
+  return v == 1;
+}
+
 static ncclResult_t getImplicitOrder(enum ncclImplicitOrder* mode, struct ncclComm* comm, bool capturing,
                                      int driver = -1) {
   if (comm->config.launchOrderImplicit == 1) {
@@ -1843,11 +1854,28 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
     bool capturing = ncclCudaGraphValid(planner->capturingGraph);
     bool useLaunchStream = capturing && !ncclGraphStreamOrderingSerialize(comm);
 
+    // VRAMShare fork (NCCL_VRAMSHARE_FAST_ORDER): the last launch was on this same user stream and nothing has used the
+    // device stream since (lagPending): everything on the device stream is already before this stream's tail, so the
+    // stream needs no wait on it, and the device stream's wait on this stream stays pending.
+    bool keepLag = false;
+#if CUDART_VERSION >= 12000
+    {
+      struct ncclStrongStream* dss = &comm->sharedRes->deviceStream;
+      unsigned long long id = 0;
+      if (!capturing && dss->lagPending && planner->streams->next == nullptr && comm->config.launchOrderImplicit != 1 &&
+          !COMPILER_ATOMIC_LOAD(&dss->everCaptured, std::memory_order_relaxed) &&
+          cudaStreamGetId(launchStream, &id) == cudaSuccess && id == dss->lagStreamId) {
+        keepLag = true;
+      }
+    }
+#endif
+
     if (useLaunchStream) {
       // GRAPH_STREAM_ORDERING=0: run kernels on the graph origin (launchStream) without a
       // secondary captureStream. Serialize graph launches by waiting on serialEvent via
       // cudaEventWaitExternal, which CUDA allows on the origin stream during capture.
       struct ncclStrongStream* ss = &comm->sharedRes->deviceStream;
+      NCCLCHECKGOTO(ncclStrongStreamResolveLag(ss), result, failure);  // VRAMShare fork: before serialEvent below
       bool firstCapture = !COMPILER_ATOMIC_LOAD(&ss->everCaptured, std::memory_order_relaxed);
       COMPILER_ATOMIC_STORE(&ss->everCaptured, true, std::memory_order_relaxed);
       if (firstCapture) {
@@ -1858,6 +1886,8 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       }
       CUDACHECKGOTO(cudaStreamWaitEvent(launchStream, ss->serialEvent, cudaEventWaitExternal), result, failure);
       deviceStream = launchStream;
+    } else if (keepLag) {
+      NCCLCHECKGOTO(ncclStrongStreamAcquireLiveKeepLag(&comm->sharedRes->deviceStream, &deviceStream), result, failure);
     } else {
       NCCLCHECKGOTO(ncclStrongStreamAcquire(planner->capturingGraph, &comm->sharedRes->deviceStream,
                                             /*concurrent=*/false, &deviceStream),
@@ -1870,7 +1900,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       CUDACHECKGOTO(cudaStreamWaitEvent(launchStream, comm->sharedRes->scratchEvent, 0), result, failure);
     }
     // userStream[0] waits on deviceStream (skip when same to avoid a self-loop in the CUDA graph)
-    if (deviceStream != launchStream) {
+    if (deviceStream != launchStream && !keepLag) {
       NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, deviceStream, comm->sharedRes->scratchEvent), result, failure);
     }
 
@@ -1976,7 +2006,13 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   NCCLCHECKGOTO(ncclCudaDriverVersion(&driverVersion), ret, do_return);
 
   CUfunction fn;
-  CUDACHECKGOTO(cudaGetFuncBySymbol(&fn, sym), ret, do_return);
+  if (sym != nullptr && sym == comm->vramshareFnSym) {  // VRAMShare fork: the last kernel's handle, no lookup
+    fn = comm->vramshareFn;
+  } else {
+    CUDACHECKGOTO(cudaGetFuncBySymbol(&fn, sym), ret, do_return);
+    comm->vramshareFnSym = sym;
+    comm->vramshareFn = fn;
+  }
 
   if (CUDART_VERSION >= 11080 && driverVersion >= 11080) {
 #if CUDART_VERSION >= 11080
@@ -2114,6 +2150,28 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
     cudaStream_t launchStream = planner->streams->stream; // First user stream gets launch
     cudaStream_t deviceStream, launchOrder;
     cudaEvent_t finishedEvent = comm->sharedRes->scratchEvent;
+
+#if CUDART_VERSION >= 12000
+    {  // VRAMShare fork (NCCL_VRAMSHARE_FAST_ORDER): leave the device stream's wait on this stream pending (see
+       // struct ncclStrongStream): one event record instead of a record and a wait here and a record and a wait in
+       // the next ncclLaunchPrepare, as long as the next launch comes on this stream.
+      struct ncclStrongStream* dss = &comm->sharedRes->deviceStream;
+      unsigned long long id = 0;
+      if (vramshareFastOrder() && !ncclCudaGraphValid(planner->capturingGraph) && planner->streams->next == nullptr &&
+          comm->config.launchOrderImplicit != 1 &&
+          !COMPILER_ATOMIC_LOAD(&dss->everCaptured, std::memory_order_relaxed) &&
+          !(comm->workFifoProduced - comm->workFifoProducedLastRecorded > comm->workFifoBytes / 8) &&
+          cudaStreamGetId(launchStream, &id) == cudaSuccess) {
+        CUDACHECK(cudaEventRecord(dss->lagEvent, launchStream));
+        dss->lagPending = true;
+        dss->lagStreamId = id;
+        NCCLCHECK(ncclStrongStreamRelease(planner->capturingGraph, dss, /*concurrent=*/false));
+        return ncclSuccess;
+      }
+      // NCCL's own order below includes whatever is pending
+      NCCLCHECK(ncclStrongStreamResolveLag(dss));
+    }
+#endif
     CUDACHECK(cudaEventRecord(finishedEvent, launchStream));
 
     if (comm->workFifoProduced - comm->workFifoProducedLastRecorded > comm->workFifoBytes / 8) {
@@ -2729,7 +2787,12 @@ ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo
       if (l == nullptr) {
         // Got to the end, this must be a new stream.
         struct ncclCudaGraph graph;
-        NCCLCHECK(ncclCudaGetCapturingGraph(&graph, info->stream, comm->config.graphUsageMode));
+        if (comm->vramshareCapValid && comm->vramshareCapStream == info->stream) {
+          graph = comm->vramshareCapGraph;  // VRAMShare fork: asked a moment ago in this same call (taskAppend)
+        } else {
+          NCCLCHECK(ncclCudaGetCapturingGraph(&graph, info->stream, comm->config.graphUsageMode));
+        }
+        comm->vramshareCapValid = false;
         if (planner->streams != nullptr && !ncclCudaGraphSame(planner->capturingGraph, graph)) {
           WARN("Streams given to a communicator within a NCCL group must either be all uncaptured or all captured by "
                "the same graph.");
@@ -3527,6 +3590,10 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
         // For cuda graph checking
         NCCLCHECK(ncclCudaGetCapturingGraph(&graph, info->stream, comm->config.graphUsageMode));
         captured = ncclCudaGraphValid(graph);
+        // VRAMShare fork: ncclPlannerSetCapturingGraph asks the same of the same stream later in this call
+        comm->vramshareCapGraph = graph;
+        comm->vramshareCapStream = info->stream;
+        comm->vramshareCapValid = true;
         bool useSymmetricAlltoAll = info->coll == ncclFuncAlltoAll && ncclSymkAlltoAllLLForced(comm);
         if (useSymmetricAlltoAll && !ncclSymkAvailable(comm, info->coll, opDev.op, info->datatype, info->count)) {
           WARN("NCCL_SYM_KERNEL requests AlltoAll_LL, but the kernel is unavailable for this operation");
@@ -3619,6 +3686,7 @@ ncclResult_t ncclEnqueueCheck(struct ncclInfo* info) {
   NCCLCHECK(ncclGroupStartInternal());
   ret = ncclSuccess;
   int devOld = -1;
+  info->comm->vramshareCapValid = false;  // VRAMShare fork: a capture state is reused within this call only
   // Check whether communicator is ready to communicate
   NCCLCHECKGOTO(ncclCommEnsureReady(info->comm), ret, fail);
 

@@ -109,6 +109,11 @@ ncclResult_t ncclStreamAdvanceToEvent(struct ncclCudaGraph g, cudaStream_t s, cu
 // Synchrnoization does not need the strong stream to be acquired.
 ncclResult_t ncclStrongStreamSynchronize(struct ncclStrongStream* ss);
 
+// VRAMShare fork (NCCL_VRAMSHARE_FAST_ORDER): make the live stream wait on a pending lagEvent (see ncclStrongStream).
+ncclResult_t ncclStrongStreamResolveLag(struct ncclStrongStream* ss);
+// VRAMShare fork: acquire the live stream of a never-captured strong stream and leave a pending lag pending.
+ncclResult_t ncclStrongStreamAcquireLiveKeepLag(struct ncclStrongStream* ss, cudaStream_t* workStream);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ncclStrongStreamCapture; // internal to ncclStrongStream
@@ -126,6 +131,15 @@ struct ncclStrongStream {
   // this event is waited on, during release it is recorded to.
   cudaEvent_t serialEvent;
 #endif
+  // VRAMShare fork (NCCL_VRAMSHARE_FAST_ORDER): a deferred "liveStream waits on a user stream". After a kernel on a
+  // user stream, ncclLaunchFinish makes the device stream wait on that stream, and the next ncclLaunchPrepare makes
+  // the user stream wait on the device stream. While launches stay on one user stream and nothing else uses the device
+  // stream, both waits are redundant: ncclLaunchFinish records lagEvent on the user stream instead and leaves the wait
+  // pending (lagPending, lagStreamId = cudaStreamGetId of that stream). Every acquire and synchronize of this strong
+  // stream, and a launch on another stream, first makes liveStream wait on lagEvent (ncclStrongStreamResolveLag).
+  bool lagPending;
+  unsigned long long lagStreamId;
+  cudaEvent_t lagEvent;
 };
 
 struct ncclCudaContext {

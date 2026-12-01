@@ -145,6 +145,9 @@ ncclResult_t ncclCudaGraphAddDestructor(struct ncclCudaGraph graph, cudaHostFn_t
 
 ncclResult_t ncclStrongStreamConstruct(struct ncclStrongStream* ss) {
   CUDACHECK(cudaStreamCreateWithFlags(&ss->liveStream, cudaStreamNonBlocking));
+  ss->lagPending = false;  // VRAMShare fork
+  ss->lagStreamId = 0;
+  CUDACHECK(cudaEventCreateWithFlags(&ss->lagEvent, cudaEventDisableTiming));
 #if CUDART_VERSION >= 11030
   ss->everCaptured = false;
   ss->captureHead = nullptr;
@@ -155,6 +158,7 @@ ncclResult_t ncclStrongStreamConstruct(struct ncclStrongStream* ss) {
 
 ncclResult_t ncclStrongStreamDestruct(struct ncclStrongStream* ss) {
   CUDACHECK(cudaStreamDestroy(ss->liveStream));
+  CUDACHECK(cudaEventDestroy(ss->lagEvent));  // VRAMShare fork
 #if CUDART_VERSION >= 11030
   struct ncclStrongStreamCapture* cap = ss->captureHead;
   while (cap) {
@@ -176,8 +180,24 @@ static void* localThreadId() {
   return &threadIdMarker;
 }
 
+// VRAMShare fork (NCCL_VRAMSHARE_FAST_ORDER): see struct ncclStrongStream.
+ncclResult_t ncclStrongStreamResolveLag(struct ncclStrongStream* ss) {
+  if (ss->lagPending) {
+    CUDACHECK(cudaStreamWaitEvent(ss->liveStream, ss->lagEvent, 0));
+    ss->lagPending = false;
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclStrongStreamAcquireLiveKeepLag(struct ncclStrongStream* ss, cudaStream_t* workStream) {
+  *workStream = ss->liveStream;
+  ss->liveAcquiredBy = localThreadId();
+  return ncclSuccess;
+}
+
 ncclResult_t ncclStrongStreamAcquire(struct ncclCudaGraph graph, struct ncclStrongStream* ss, bool concurrent,
                                      cudaStream_t* workStream) {
+  NCCLCHECK(ncclStrongStreamResolveLag(ss));  // VRAMShare fork: a pending wait comes first, live or captured
 #if CUDART_VERSION >= 11030
   bool mixing = graph.graphUsageMode == 2;
   if (graph.graphId == ULLONG_MAX) {
@@ -444,6 +464,7 @@ fail:
 }
 
 ncclResult_t ncclStrongStreamSynchronize(struct ncclStrongStream* ss) {
+  NCCLCHECK(ncclStrongStreamResolveLag(ss));  // VRAMShare fork
 #if CUDART_VERSION >= 11030
   CUDACHECK(cudaStreamWaitEvent(ss->liveStream, ss->serialEvent, 0));
 #endif

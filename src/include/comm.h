@@ -863,6 +863,14 @@ struct ncclComm {
   // VRAMShare fork: two ranks, NCCL_VRAMSHARE_ONE_MSG on both: bytes per channel up to which the ring all-reduce's LL
   // kernel sends its input in one message and reduces what arrives (one cross-GPU latency instead of two); 0: off.
   int vramshareOneMsg;
+  // VRAMShare fork: the kernel function last launched (ncclLaunchKernel), so a repeat needs no cudaGetFuncBySymbol.
+  void* vramshareFnSym;
+  CUfunction vramshareFn;
+  // VRAMShare fork: the capture state of a stream, asked in taskAppend and used by ncclPlannerSetCapturingGraph in the
+  // same API call (ncclEnqueueCheck clears it at the start of every call), so one query per call instead of two.
+  bool vramshareCapValid;
+  cudaStream_t vramshareCapStream;
+  struct ncclCudaGraph vramshareCapGraph;
   bool isAllDirectP2p; // Subject to NCCL_P2P_LEVEL (for local ranks only).
   bool isAllCudaP2p; // Raw CUDA capability (for local ranks only).
   // VRAMShare fork (NCCL_VRAMSHARE_SPLIT_BYTES): the transports this communicator may use (one bit per TRANSPORT_*,
