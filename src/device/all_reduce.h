@@ -120,11 +120,8 @@ __device__ __forceinline__ void runRingTwoRanksOneMsg(int tid, int nthreads, str
 // in one order fixed by ring position (recvHeldReduce3Copy), so the results are bit-identical on all ranks, in place
 // too (the own input is read before the output is written, by the same thread). Per chunk (one LL step) two sends and
 // two receives on each connection: calcCollChunking counts the same.
-// Not inlined: inlined into RunWorkColl's LL ring it made every LL all-reduce slower, two ranks included (two RTX
-// 3090s over CUDA P2P, 8 KiB: 9.9 us against 9.1 not inlined; three, 12 KiB: 15.0 against 14.1). The call costs this
-// path about 0.5 us (three RTX 3090s, up to 384 B: 8.9-9.2 us against 8.4-8.5 inlined, 10.5-10.9 for the ring).
 template <typename T, typename RedOp, typename Proto>
-__device__ __noinline__ void runRingThreeRanksTwoMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
+__device__ __forceinline__ void runRingThreeRanksTwoMsgBody(int tid, int nthreads, struct ncclDevWorkColl* work) {
   ncclRing* ring = &ncclShmem.channel.ring;
   const int pos = ring->index;
   ssize_t gridOffset;
@@ -142,6 +139,22 @@ __device__ __noinline__ void runRingThreeRanksTwoMsg(int tid, int nthreads, stru
     prims.recvSendHold(nelem);
     prims.recvHeldReduce3Copy(offset, offset, nelem, pos, /*postOp=*/true);
   }
+}
+
+// The ring kernel calls it out of line: inlined into RunWorkColl's LL ring it made every LL all-reduce slower, two
+// ranks included (two RTX 3090s over CUDA P2P, 8 KiB: 9.9 us against 9.1 not inlined; three, 12 KiB: 15.0 against
+// 14.1). The call costs this path about 0.5 us (three RTX 3090s, up to 384 B: 8.9-9.2 us against 8.4-8.5 inlined,
+// 10.5-10.9 for the ring); the small kernel (RunWorkBatchVsSmall below) has it inline.
+template <typename T, typename RedOp, typename Proto>
+__device__ __noinline__ void runRingThreeRanksTwoMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
+  runRingThreeRanksTwoMsgBody<T, RedOp, Proto>(tid, nthreads, work);
+}
+
+// The ring out of line, for the small kernel below: there it runs only for a part above the one-message limit, which
+// the host does not send to that kernel (a safety net, not a path).
+template <typename T, typename RedOp, typename Proto>
+__device__ __noinline__ void runRingCall(int tid, int nthreads, struct ncclDevWorkColl* work) {
+  runRing<T, RedOp, Proto>(tid, nthreads, work);
 }
 
 template <typename T, typename RedOp, typename Proto>
@@ -860,3 +873,42 @@ struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_TREE, NCCL_PROTO_LL128
     runTreeSplit<T, RedOp, ProtoLL128>(tid, nthreads, work);
   }
 };
+
+// VRAMShare fork: a kernel of its own for small all-reduces of two and three ranks (ncclDevKernel_AllReduce_Sum_<ty>_
+// RING_LL_VsSmall, launched by enqueue.cc when every collective of a plan is one of these). It holds the one-message
+// path of two ranks and the two-message path of three inline and nothing of the ring, so the kernel the GPU fetches
+// for a small call is far smaller than the specialized ring kernel (its LL ring all-reduce grew from 2,032 to 2,704
+// SASS instructions when the three-rank path was inlined there, and every LL all-reduce got slower, 2026-12-01).
+// Works of other functions run through ncclDevFuncTable as in any kernel; a part above the limit through runRingCall.
+template <typename T, typename RedOp>
+struct RunWorkBatchVsSmall {
+  __device__ __forceinline__ void run() {
+    int tid = threadIdx.x;
+    NVCC_PRAGMA_UNROLL_DISABLED
+    for (int w = 0; w < ncclShmem.nWorks; w++) {
+      struct ncclDevWorkColl* work = (struct ncclDevWorkColl*)(ncclShmem.workStorage + w * ncclShmem.workSize);
+      if (w != 0) {
+        struct ncclDevWorkColl* workPrev =
+          (struct ncclDevWorkColl*)(ncclShmem.workStorage + (w - 1) * ncclShmem.workSize);
+        if (work->nWarps != workPrev->nWarps) __syncthreads();
+      }
+      int subtn = work->nWarps * WARP_SIZE;
+      if (tid >= subtn) continue;
+      ssize_t gridOffset, channelCount, chunkCount;
+      ncclCollCbdPart(work, ncclShmem.channelId, ProtoLL::Id, sizeof(T), (ssize_t*)nullptr, &gridOffset,
+                      &channelCount, &chunkCount);
+      if ((ncclShmem.comm.nRanks == 2 || ncclShmem.comm.nRanks == 3) && ncclShmem.comm.vramshareOneMsg > 0 &&
+          channelCount * (ssize_t)sizeof(T) <= (ssize_t)ncclShmem.comm.vramshareOneMsg) {
+        if (ncclShmem.comm.nRanks == 2) runRingTwoRanksOneMsg<T, RedOp, ProtoLL>(tid, subtn, work);
+        else runRingThreeRanksTwoMsgBody<T, RedOp, ProtoLL>(tid, subtn, work);
+      } else {
+        runRingCall<T, RedOp, ProtoLL>(tid, subtn, work);
+      }
+    }
+  }
+};
+
+#define DEFINE_ncclDevKernelVsSmall(suffix, ty, specializedFnId) \
+  __global__ void ncclDevKernel_##suffix(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K) { \
+    ncclKernelMain<specializedFnId, RunWorkBatchVsSmall<ty, FuncSum<ty>>>(&args4K.args); \
+  }

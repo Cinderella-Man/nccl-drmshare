@@ -369,6 +369,9 @@ struct ncclKernelPlan {
   bool isRma;
   enum ncclDevWorkStorageType workStorageType;
   bool kernelSpecialized;
+  // VRAMShare fork: 0 no collective yet, 1 every collective fits the small all-reduce kernel (enqueue.cc), -1 not.
+  int vramshareSmall;
+  int vramshareSmallType;
   int kernelDynSmem; // only for symmetric kernels
   void* kernelFn;
   union {

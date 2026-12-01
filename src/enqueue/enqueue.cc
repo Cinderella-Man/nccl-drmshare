@@ -342,6 +342,7 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
 
 NCCL_PARAM(GraphRegister, "GRAPH_REGISTER", 1);
 
+static bool vramshareSmallKernel();
 static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl* task, int nChannels, size_t nBytes,
                                      /*outputs*/ uint32_t* outChunkSize, uint32_t* outDirectFlags,
                                      struct ncclProxyOp* proxyOp);
@@ -888,6 +889,18 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       plan->kernelFn = ncclDevKernelForFunc[task->devFuncId];
       plan->kernelSpecialized = ncclDevKernelForFuncIsSpecialized[task->devFuncId];
     }
+    { // VRAMShare fork: does this collective fit the small all-reduce kernel? The same test as the kernel's
+      // (all_reduce.h) and calcCollChunking's: two or three ranks, one channel, the bytes within the one-message limit.
+      bool fits = vramshareSmallKernel() && task->func == ncclFuncAllReduce && task->algorithm == NCCL_ALGO_RING &&
+                  task->protocol == NCCL_PROTO_LL && task->opDev.op == ncclDevSum && comm->vramshareOneMsg > 0 &&
+                  (comm->nRanks == 2 || comm->nRanks == 3) && devWork->channelLo == devWork->channelHi &&
+                  workNode->workType == ncclDevWorkTypeColl &&
+                  task->count * ncclTypeSize(task->datatype) <= (size_t)comm->vramshareOneMsg &&
+                  (plan->vramshareSmall == 0 || plan->vramshareSmallType == (int)task->datatype) &&
+                  ncclDevKernelVsSmallFor(task->datatype) != nullptr;
+      plan->vramshareSmall = (plan->vramshareSmall >= 0 && fits) ? 1 : -1;
+      plan->vramshareSmallType = (int)task->datatype;
+    }
     // Profiler
     plan->groupApiEventHandle = task->groupApiEventHandle;
 
@@ -1263,6 +1276,7 @@ static ncclResult_t scheduleP2pTasksToPlan(struct ncclComm* comm, int* p2pEpoch,
   struct ncclKernelPlanner::Peer* peers = comm->planner.peers;
 
   plan->threadPerBlock = std::max(plan->threadPerBlock, NCCL_MAX_NTHREADS);
+  plan->vramshareSmall = -1;  // VRAMShare fork: the small all-reduce kernel only for plans of small all-reduces
   if (!plan->kernelSpecialized) {
     plan->kernelFn = ncclDevKernelForFunc[ncclDevFuncId_P2p()];
     plan->kernelSpecialized = ncclDevKernelForFuncIsSpecialized[ncclDevFuncId_P2p()];
@@ -1723,6 +1737,18 @@ static bool ncclGraphStreamOrderingSerialize(struct ncclComm* comm) {
 
 // VRAMShare fork: NCCL_VRAMSHARE_FAST_ORDER (default 1): launches that follow each other on one user stream skip the
 // device stream's two waits (see struct ncclStrongStream in strongstream.h). 0: NCCL's own order every time.
+// VRAMShare fork: NCCL_VRAMSHARE_SMALL_KERNEL (default 1): a plan whose every collective is an all-reduce of two or
+// three ranks small enough for the one-message paths runs on the small kernel (all_reduce.h, RunWorkBatchVsSmall)
+// instead of the specialized ring kernel. 0: the ring kernel always.
+static bool vramshareSmallKernel() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_SMALL_KERNEL");
+    v = (e && atoi(e) == 0) ? 0 : 1;
+  }
+  return v == 1;
+}
+
 static bool vramshareFastOrder() {
   static int v = -1;
   if (v < 0) {
@@ -2001,6 +2027,8 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   struct ncclKernelPlanner* planner = &comm->planner;
   int nChannels = countOneBits(plan->channelMask);
   void* sym = plan->kernelFn;
+  // VRAMShare fork: a plan of small all-reduces runs on the small kernel (scheduleCollTasksToPlan decided).
+  if (plan->vramshareSmall == 1 && !plan->isSymColl) sym = ncclDevKernelVsSmallFor(plan->vramshareSmallType);
   dim3 grid = {(unsigned)nChannels, 1, 1};
   dim3 block = {(unsigned)plan->threadPerBlock, 1, 1};
   int smem = plan->isSymColl ? plan->kernelDynSmem : ncclShmemDynamicSize(comm->cudaArch);
