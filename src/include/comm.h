@@ -865,7 +865,8 @@ struct ncclComm {
   struct ncclRegCache regCache;
   int isAllNvlink;
   // VRAMShare fork: two ranks, NCCL_VRAMSHARE_ONE_MSG on both: bytes per channel up to which the ring all-reduce's LL
-  // kernel sends its input in one message and reduces what arrives (one cross-GPU latency instead of two); 0: off.
+  // kernel sends its input in one message and reduces what arrives (one cross-GPU latency instead of two); three
+  // ranks, NCCL_VRAMSHARE_ONE_MSG3: the same in two messages instead of four; 0: off.
   int vramshareOneMsg;
   // VRAMShare fork: the kernel function last launched (ncclLaunchKernel), so a repeat needs no cudaGetFuncBySymbol.
   void* vramshareFnSym;

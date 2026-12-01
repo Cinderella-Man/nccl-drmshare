@@ -408,4 +408,70 @@ public:
   __device__ void recvReduceCopySend(intptr_t inpIx, intptr_t outIx, int eltN, bool postOp = false) {
     return LLGenericOp<1, 1, Input, Output>(inpIx, outIx, eltN, postOp);
   }
+
+  // VRAMShare fork: the three-rank all-reduce in two messages (all_reduce.h, runRingThreeRanksTwoMsg). recvSendHold
+  // receives the previous rank's input and forwards it to the next rank unchanged, and keeps its FIFO slot: the head is
+  // not posted, so the sender cannot reuse the slot and recvHeldReduce3Copy can read it again. Both use connection 0.
+  __device__ void recvSendHold(int nelem) {
+    nelem = nelem < 0 ? 0 : nelem;
+    waitSend(divUp(nelem, EltPerLine) * sizeof(ncclLLFifoLine));
+    int left = nelem - tid * EltPerLine;
+    int offset = tid;
+    const int eltPerTrip = nthreads * EltPerLine;
+    while (left > 0) {
+      uint64_t v = readLL(offset, 0);
+      storeLL(sendPtr(0) + offset, v, sendFlag(0));
+      left -= eltPerTrip;
+      offset += nthreads;
+    }
+    incRecv(0);  // the next receive reads the next slot; its head and this one's are posted by recvHeldReduce3Copy
+    incSend(0, offset);
+  }
+
+  // Receives the input of the rank two places back (forwarded by the previous rank), reads the previous rank's input
+  // again from the slot recvSendHold kept, and adds the three in one order fixed by ring position (input of position
+  // 0, then 1, then 2), so every rank computes the same bits: pos is this rank's ring index. Then frees both slots.
+  __device__ void recvHeldReduce3Copy(intptr_t inpIx, intptr_t outIx, int nelem, int pos, bool postOp) {
+    nelem = nelem < 0 ? 0 : nelem;
+    T* srcElts = userBufs[Input] + inpIx + tid * EltPerLine;
+    T* dstElts = userBufs[Output] + outIx + tid * EltPerLine;
+    union ncclLLFifoLine* held = recvBuff[0] + ((recvStep[0] - 1) % NCCL_STEPS) * stepLines;
+    const uint32_t heldFlag = NCCL_LL_FLAG(recvStep[0]);  // the flag of step recvStep[0] - 1
+    int left = nelem - tid * EltPerLine;
+    int offset = tid;
+    const int eltPerTrip = nthreads * EltPerLine;
+    while (left > 0) {
+      int eltInLine = EltPerLine < left ? EltPerLine : left;
+      DataLoader dl;
+      dl.loadBegin(srcElts, eltInLine);
+      uint64_t two = readLL(offset, 0);  // input of position pos - 2
+      uint64_t one;                      // input of position pos - 1, still in the held slot
+      {
+        union ncclLLFifoLine* src = held + offset;
+        uint32_t d1, f1, d2, f2;
+        int spins = 0;
+        do {
+          asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                       : "=r"(d1), "=r"(f1), "=r"(d2), "=r"(f2)
+                       : "l"(&src->i4)
+                       : "memory");
+          if (checkAbort(abort, 1, spins)) break;
+        } while (f1 != heldFlag || f2 != heldFlag);
+        one = d1 + (((uint64_t)d2) << 32);
+      }
+      uint64_t own = applyPreOp(redOp, dl.loadFinish());
+      uint64_t r = pos == 0 ? applyReduce(redOp, applyReduce(redOp, own, two), one)    // (v0 + v1) + v2
+                 : pos == 1 ? applyReduce(redOp, applyReduce(redOp, one, own), two)    // (v0 + v1) + v2
+                            : applyReduce(redOp, applyReduce(redOp, two, one), own);   // (v0 + v1) + v2
+      if (postOp) r = applyPostOp(redOp, r);
+      storeData(dstElts, r, eltInLine);
+      srcElts += eltPerTrip;
+      dstElts += eltPerTrip;
+      left -= eltPerTrip;
+      offset += nthreads;
+    }
+    incRecv(0);
+    postRecv();  // the held slot
+    postRecv();  // this one
+  }
 };

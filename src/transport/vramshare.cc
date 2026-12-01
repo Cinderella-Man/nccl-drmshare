@@ -138,6 +138,21 @@ int vramshareOneMsgSetting() {
   return v;
 }
 
+// NCCL_VRAMSHARE_ONE_MSG3: the same for three ranks, in two messages instead of the ring's four (all_reduce.h,
+// runRingThreeRanksTwoMsg), up to this many bytes per channel. Unset or 1: 512 B. Measured 2026-12-01 on three
+// RTX 3090s (one behind the chipset): up to 512 B -6 to -17 % over CUDA P2P, -10 to -18 % over host memory, -10 to
+// -20 % over VRAMShare direct; at 1 KiB mixed (+19 % over host memory); from 2 KiB a loss (+66 % over host memory at
+// 2 KiB: the chain moves 1.5 times the ring's bytes, each step all of them). 0: off; any other value: that limit.
+int vramshareOneMsg3Setting() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_ONE_MSG3");
+    long long x = e ? strtoll(e, NULL, 0) : 1;
+    v = x <= 0 ? 0 : x == 1 ? 512 : (int)std::min(x, (long long)(1 << 30));
+  }
+  return v;
+}
+
 // The small lane's companion (NCCL_VRAMSHARE_SPLIT_BYTES: named "vramshare-small" by ncclVramshareFinish in init.cc).
 bool ncclVramshareIsSmallLane(const struct ncclComm* comm) {
   return comm && comm->config.commName && strcmp(comm->config.commName, "vramshare-small") == 0;
