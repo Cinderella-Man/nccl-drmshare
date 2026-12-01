@@ -1858,14 +1858,17 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
     // device stream since (lagPending): everything on the device stream is already before this stream's tail, so the
     // stream needs no wait on it, and the device stream's wait on this stream stays pending.
     bool keepLag = false;
+    planner->vramshareStreamIdValid = false;
 #if CUDART_VERSION >= 12000
     {
       struct ncclStrongStream* dss = &comm->sharedRes->deviceStream;
       unsigned long long id = 0;
       if (!capturing && dss->lagPending && planner->streams->next == nullptr && comm->config.launchOrderImplicit != 1 &&
           !COMPILER_ATOMIC_LOAD(&dss->everCaptured, std::memory_order_relaxed) &&
-          cudaStreamGetId(launchStream, &id) == cudaSuccess && id == dss->lagStreamId) {
-        keepLag = true;
+          cudaStreamGetId(launchStream, &id) == cudaSuccess) {
+        planner->vramshareStreamId = id;  // ncclLaunchFinish asks the same of the same stream
+        planner->vramshareStreamIdValid = true;
+        keepLag = id == dss->lagStreamId;
       }
     }
 #endif
@@ -2156,12 +2159,14 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
        // struct ncclStrongStream): one event record instead of a record and a wait here and a record and a wait in
        // the next ncclLaunchPrepare, as long as the next launch comes on this stream.
       struct ncclStrongStream* dss = &comm->sharedRes->deviceStream;
-      unsigned long long id = 0;
+      unsigned long long id = planner->vramshareStreamId;
+      bool idKnown = planner->vramshareStreamIdValid;  // asked in ncclLaunchPrepare for this launch
+      planner->vramshareStreamIdValid = false;
       if (vramshareFastOrder() && !ncclCudaGraphValid(planner->capturingGraph) && planner->streams->next == nullptr &&
           comm->config.launchOrderImplicit != 1 &&
           !COMPILER_ATOMIC_LOAD(&dss->everCaptured, std::memory_order_relaxed) &&
           !(comm->workFifoProduced - comm->workFifoProducedLastRecorded > comm->workFifoBytes / 8) &&
-          cudaStreamGetId(launchStream, &id) == cudaSuccess) {
+          (idKnown || cudaStreamGetId(launchStream, &id) == cudaSuccess)) {
         CUDACHECK(cudaEventRecord(dss->lagEvent, launchStream));
         dss->lagPending = true;
         dss->lagStreamId = id;

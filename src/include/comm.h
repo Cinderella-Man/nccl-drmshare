@@ -511,6 +511,10 @@ struct ncclKernelPlanner {
   bool persistent;
   // The list of user streams aggregated over all tasks present.
   struct ncclCudaStreamList* streams;
+  // VRAMShare fork (NCCL_VRAMSHARE_FAST_ORDER): cudaStreamGetId of streams->stream, asked once per launch in
+  // ncclLaunchPrepare and used again in ncclLaunchFinish (0 / false: not asked).
+  unsigned long long vramshareStreamId;
+  bool vramshareStreamIdValid;
   // The most recent user stream. Ignored if streams==nullptr
   cudaStream_t streamRecent;
   // The graph capturing all user streams or invalid if none. Thus we restrict the
