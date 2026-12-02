@@ -38,7 +38,7 @@ struct vsI8Exchange {
   void* ptr;
   size_t size;
   uint64_t hostHash, pidHash;
-  long on, minBytes, cap, kind, bits, rot;
+  long on, minBytes, cap, kind, bits, rot, inl;
   int fd;  // kind 2: this rank's dma-buf, a number in the other rank's process
 };
 
@@ -82,6 +82,7 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   mine->bits = vsI8Setting("NCCL_VRAMSHARE_INT8_BITS", 8);
   if (mine->bits != 8 && mine->bits != 6 && mine->bits != 4) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_BITS must be 8, 6 or 4";
   mine->rot = vsI8Setting("NCCL_VRAMSHARE_INT8_ROTATE", 0) != 0;
+  mine->inl = vsI8Setting("NCCL_VRAMSHARE_INT8_INLINE", 0) != 0;
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
   if (mine->on && kind == 2) {
@@ -106,7 +107,7 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
     if (!ex[r].on) why = "off on another rank";
     else if (ex[r].kind != mine->kind) why = "the ranks see the pairs differently (CUDA P2P on one, VRAMShare on another)";
     else if (ex[r].minBytes != mine->minBytes || ex[r].cap != mine->cap || ex[r].bits != mine->bits ||
-             ex[r].rot != mine->rot)
+             ex[r].rot != mine->rot || ex[r].inl != mine->inl)
       why = "the ranks' NCCL_VRAMSHARE_INT8_* differ";
   }
   void* vkPeer = nullptr;
@@ -136,6 +137,7 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->args.cap = (size_t)mine->cap;
   s->args.skip = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_SKIP", 0) & 7;
   s->args.order = vsI8Setting("NCCL_VRAMSHARE_INT8_ORDER", 0) != 0;
+  s->args.inl = (int)mine->inl;
   if (s->args.skip)
     WARN("VRAMShare fork: NCCL_VRAMSHARE_INT8_SKIP=%d: a diagnostic, the compressed all-reduce's results are wrong",
          s->args.skip);

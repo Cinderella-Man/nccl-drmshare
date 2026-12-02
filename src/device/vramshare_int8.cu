@@ -12,7 +12,8 @@
  * Options: NCCL_VRAMSHARE_INT8_BITS 6 or 4 packs fewer bits per value (same blocks and scales);
  * NCCL_VRAMSHARE_INT8_ROTATE=1 rotates each 32-value block (signs + Walsh-Hadamard) before coding, so an outlier no
  * longer sets its block's scale (vsRotate); NCCL_VRAMSHARE_INT8_ORDER=1 gives each block one contiguous stretch to
- * write instead of dealing units to warps across the grid. Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
+ * write instead of dealing units to warps across the grid; NCCL_VRAMSHARE_INT8_INLINE=1 stores each unit's scales right
+ * after its data (vsRec). Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
  * by the gather's last block, so CUDA graphs replay correctly. The blocks of one kernel wait only for other ranks;
  * the grid is at most one block per SM, so all blocks are resident and every phase-1 block finishes.
  *
@@ -48,6 +49,23 @@ __device__ __forceinline__ int8_t* vsSum(const vsInt8Args& a, int r) {
 }
 __device__ __forceinline__ __half* vsSSum(const vsInt8Args& a, int r) {
   return reinterpret_cast<__half*>(a.buf[r] + 4096 + (size_t)a.n * a.cap + (size_t)a.n * (a.cap / 32) * 2 + a.cap);
+}
+// Unit u's data and its 32 scales. NCCL_VRAMSHARE_INT8_INLINE=1: one record per unit, the scales right after the data
+// (UB + 64 bytes: a warp writes one contiguous run); the same bytes per slot (cap + cap / 16) as the split layout.
+template <int UB> __device__ __forceinline__ int8_t* vsRec(const vsInt8Args& a, int r, int slot, long long u) {
+  return reinterpret_cast<int8_t*>(a.buf[r] + 4096) + (size_t)slot * (a.cap + a.cap / 16) + (size_t)u * (UB + 64);
+}
+template <int UB> __device__ __forceinline__ int8_t* vsStgU(const vsInt8Args& a, int r, int src, long long u) {
+  return a.inl ? vsRec<UB>(a, r, src, u) : vsStg(a, r, src) + u * UB;
+}
+template <int UB> __device__ __forceinline__ __half* vsSStgU(const vsInt8Args& a, int r, int src, long long u) {
+  return a.inl ? reinterpret_cast<__half*>(vsRec<UB>(a, r, src, u) + UB) : vsSStg(a, r, src) + u * 32;
+}
+template <int UB> __device__ __forceinline__ int8_t* vsSumU(const vsInt8Args& a, int r, long long u) {
+  return a.inl ? vsRec<UB>(a, r, a.n, u) : vsSum(a, r) + u * UB;
+}
+template <int UB> __device__ __forceinline__ __half* vsSSumU(const vsInt8Args& a, int r, long long u) {
+  return a.inl ? reinterpret_cast<__half*>(vsRec<UB>(a, r, a.n, u) + UB) : vsSSum(a, r) + u * 32;
 }
 
 __device__ __forceinline__ unsigned vsLdAcquire(const unsigned* p) {
@@ -352,8 +370,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     uint4 q0, q1;
     __half sc;
     vsEncB<BITS>(v, q0, q1, sc);
-    vsPutB<BITS>(vsStg(a, o, me) + u * UB, lane, q0, q1);
-    vsSStg(a, o, me)[u * 32 + lane] = sc;
+    vsPutB<BITS>(vsStgU<UB>(a, o, me, u), lane, q0, q1);
+    vsSStgU<UB>(a, o, me, u)[lane] = sc;
   }
   vsLastBlock(ctl + VSI8_CNT + 0, [&]() {
     for (int o = 0; o < n; o++)
@@ -374,9 +392,9 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     for (int src = 0; src < n; src++) {
       if (src == me) continue;
       uint4 q0, q1;
-      vsGetB<BITS>(vsStg(a, me, src) + u * UB, lane, q0, q1);
+      vsGetB<BITS>(vsStgU<UB>(a, me, src, u), lane, q0, q1);
       float v[32];
-      vsDecB<BITS>(q0, q1, __ldcg(vsSStg(a, me, src) + u * 32 + lane), v);
+      vsDecB<BITS>(q0, q1, __ldcg(vsSStgU<UB>(a, me, src, u) + lane), v);
 #pragma unroll
       for (int i = 0; i < 32; i++) s[i] += v[i];
     }
@@ -389,8 +407,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     vsStore16<T>(out + u * VSI8_UNIT + o1, r + 16);
     for (int o = 0; o < n; o++) {
       if (o == me) continue;
-      vsPutB<BITS>(vsSum(a, o) + u * UB, lane, q0, q1);
-      vsSSum(a, o)[u * 32 + lane] = sc;
+      vsPutB<BITS>(vsSumU<UB>(a, o, u), lane, q0, q1);
+      vsSSumU<UB>(a, o, u)[lane] = sc;
     }
   }
   vsLastBlock(ctl + VSI8_CNT + 1, [&]() {
@@ -406,9 +424,9 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   for (long long j = j0; j < j1; j += js) {
     const long long u = j < mb ? j : j + mn;
     uint4 q0, q1;
-    vsGetB<BITS>(vsSum(a, me) + u * UB, lane, q0, q1);
+    vsGetB<BITS>(vsSumU<UB>(a, me, u), lane, q0, q1);
     float v[32];
-    vsDecOut<BITS, ROT>(q0, q1, __ldcg(vsSSum(a, me) + u * 32 + lane), v);
+    vsDecOut<BITS, ROT>(q0, q1, __ldcg(vsSSumU<UB>(a, me, u) + lane), v);
     vsStore16<T>(out + u * VSI8_UNIT + o0, v);
     vsStore16<T>(out + u * VSI8_UNIT + o1, v + 16);
   }
