@@ -329,7 +329,12 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
   __device__ __forceinline__ void loadSendSync() {
     if (tid < fan.nsend()) {
       sendConnHeadPtr = sendConn->head;
-      sendConnHeadCache = *sendConnHeadPtr;
+      // VRAMShare fork (NCCL_VRAMSHARE_HEAD_CACHE): where the head lives in host memory (system RAM, VRAMShare's direct
+      // mode), NCCL's read here made every kernel wait one PCIe round trip before its first send. The receiver only
+      // moves the head forward (every protocol on the connection), so the value the last kernel saw, saved next to
+      // step, is a safe lower bound; waitSend reads the real head once the buffer may be full. A head in device memory
+      // (CUDA P2P) is read as before: there the read is cheap and a stale value made longer calls poll mid-call.
+      sendConnHeadCache = (sendConn->flags & NCCL_VRAMSHARE_HEAD_HOST) ? sendConn->vsHeadSeen : *sendConnHeadPtr;
       sendConnHead = sendConn->step;
       sendConnFifo = sendConn->connFifo;
     }
@@ -369,7 +374,10 @@ public:
   __device__ ~Primitives() {
     // Save steps for the next operation
     if (tid >= nthreads - WARP_SIZE && wid < fan.nrecv()) recvConn->step = recvConnHead;
-    if (tid < fan.nsend()) sendConn->step = sendConnHead;
+    if (tid < fan.nsend()) {
+      sendConn->step = sendConnHead;
+      sendConn->vsHeadSeen = sendConnHeadCache;  // VRAMShare fork: see loadSendSync
+    }
     // Ensure all steps written back
     barrier();
   }

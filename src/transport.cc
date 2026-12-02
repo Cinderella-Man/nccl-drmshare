@@ -40,6 +40,24 @@ static bool vramshareShmChannel(int channelId) {
   return mix.s > 0 && (channelId % (mix.d + mix.s)) >= mix.d;
 }
 
+// VRAMShare fork: NCCL_VRAMSHARE_HEAD_CACHE (default 1): a send connection whose head lives in host memory (system RAM,
+// VRAMShare's direct mode) is marked NCCL_VRAMSHARE_HEAD_HOST, so its LL sender starts from the head value its last
+// kernel saw instead of reading the head across PCIe at every kernel start (prims_ll.h). 0: NCCL's read everywhere.
+static void vramshareMarkHostHead(struct ncclConnInfo* c) {
+  static int on = -1;
+  if (on < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_HEAD_CACHE");
+    on = (e && atoi(e) == 0) ? 0 : 1;
+  }
+  if (!on || c->head == nullptr) return;
+  cudaPointerAttributes a;
+  if (cudaPointerGetAttributes(&a, c->head) != cudaSuccess) {
+    (void)cudaGetLastError();  // unknown memory: NCCL's read
+    return;
+  }
+  if (a.type == cudaMemoryTypeHost) c->flags |= NCCL_VRAMSHARE_HEAD_HOST;
+}
+
 template <int type>
 static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclConnect* connect,
                                     int channelId, int peer, int connIndex, int* transportType) {
@@ -294,6 +312,7 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                               ret, fail);
                 if (ret == ncclSuccess) {
                   conn->connected = 1;
+                  vramshareMarkHostHead(&conn->conn);  // VRAMShare fork
                   /* comm->channels[c].devPeers[sendPeer]->send[connIndex] is a device memory access. */
                   CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[sendPeer]->send[connIndex],
                                                 &conn->conn, sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice,
