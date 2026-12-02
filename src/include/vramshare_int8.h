@@ -28,6 +28,7 @@ struct ncclVramshareInt8 {
   char* peerPtr[VSI8_MAXRANKS];  // mappings to free (nullptr for this rank)
   int samePid[VSI8_MAXRANKS];
   size_t minBytes;             // Sum all-reduces of f32 / bf16 / f16 from minBytes (and count <= cap) take this path
+  int bits;                    // NCCL_VRAMSHARE_INT8_BITS: 8 (default), 6 or 4
   int nBlocks;
 };
 
@@ -40,7 +41,7 @@ ncclResult_t ncclVramshareInt8Free(struct ncclComm* comm);
 bool ncclVramshareInt8Qualifies(struct ncclComm* comm, size_t count, ncclDataType_t datatype, ncclRedOp_t op);
 // From taskAppend: launches the call on the compressed path when it qualifies (*done = 1).
 ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, int* done);
-cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, const struct vsInt8Args* a,
+cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, int bits, const struct vsInt8Args* a,
                                     int nBlocks, cudaStream_t stream);
 
 #endif

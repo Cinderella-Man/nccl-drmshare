@@ -38,7 +38,7 @@ struct vsI8Exchange {
   void* ptr;
   size_t size;
   uint64_t hostHash, pidHash;
-  long on, minBytes, cap, kind;
+  long on, minBytes, cap, kind, bits;
   int fd;  // kind 2: this rank's dma-buf, a number in the other rank's process
 };
 
@@ -79,6 +79,8 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   mine->minBytes = vsI8Setting("NCCL_VRAMSHARE_INT8_MIN", 1 << 20);
   mine->cap = vsI8Setting("NCCL_VRAMSHARE_INT8_MAX", 16 << 20) / 1024 * 1024;
   if (mine->cap < 1024) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_MAX below 1024";
+  mine->bits = vsI8Setting("NCCL_VRAMSHARE_INT8_BITS", 8);
+  if (mine->bits != 8 && mine->bits != 6 && mine->bits != 4) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_BITS must be 8, 6 or 4";
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
   if (mine->on && kind == 2) {
@@ -102,7 +104,8 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   for (int r = 0; !why && r < n; r++) {
     if (!ex[r].on) why = "off on another rank";
     else if (ex[r].kind != mine->kind) why = "the ranks see the pairs differently (CUDA P2P on one, VRAMShare on another)";
-    else if (ex[r].minBytes != mine->minBytes || ex[r].cap != mine->cap) why = "the ranks' NCCL_VRAMSHARE_INT8_* differ";
+    else if (ex[r].minBytes != mine->minBytes || ex[r].cap != mine->cap || ex[r].bits != mine->bits)
+      why = "the ranks' NCCL_VRAMSHARE_INT8_* differ";
   }
   void* vkPeer = nullptr;
   if (!why && kind == 2) {  // map the other rank's buffer, then both ranks agree that both mappings work
@@ -160,6 +163,7 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
     s->peerPtr[r] = (char*)p;
   }
   s->minBytes = (size_t)mine->minBytes;
+  s->bits = (int)mine->bits;
   int sms = 0;
   CUDACHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, comm->cudaDev));
   s->nBlocks = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_BLOCKS", sms < 64 ? sms : 64);
@@ -168,9 +172,9 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   comm->vramshareInt8 = s;
   free(ex);
   if (me == 0)
-    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: compressed all-reduce over %s (int8 + a scale per 32 values) for "
+    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: compressed all-reduce over %s (%d-bit values + a scale per 32) for "
          "Sum of f32/bf16/f16 from %zu bytes, up to %zu values, %d blocks (lossy; NCCL_VRAMSHARE_INT8=0: off)",
-         kind == 2 ? "VRAMShare's direct lane" : "CUDA P2P", s->minBytes, s->args.cap, s->nBlocks);
+         kind == 2 ? "VRAMShare's direct lane" : "CUDA P2P", s->bits, s->minBytes, s->args.cap, s->nBlocks);
   return ncclSuccess;
 }
 
@@ -226,7 +230,8 @@ ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, 
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
-  cudaError_t err = ncclVramshareInt8Launch(info->recvbuff, info->sendbuff, info->count, ty, &a, s->nBlocks, info->stream);
+  cudaError_t err = ncclVramshareInt8Launch(info->recvbuff, info->sendbuff, info->count, ty, s->bits, &a, s->nBlocks,
+                                            info->stream);
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
   if (err != cudaSuccess) {
     WARN("VRAMShare fork: compressed all-reduce launch failed: %s", cudaGetErrorString(err));
