@@ -11,7 +11,8 @@
  *   gather  after every owner's second flag: their stretches decoded into the output
  * Options: NCCL_VRAMSHARE_INT8_BITS 6 or 4 packs fewer bits per value (same blocks and scales);
  * NCCL_VRAMSHARE_INT8_ROTATE=1 rotates each 32-value block (signs + Walsh-Hadamard) before coding, so an outlier no
- * longer sets its block's scale (vsRotate). Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
+ * longer sets its block's scale (vsRotate); NCCL_VRAMSHARE_INT8_ORDER=1 gives each block one contiguous stretch to
+ * write instead of dealing units to warps across the grid. Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
  * by the gather's last block, so CUDA graphs replay correctly. The blocks of one kernel wait only for other ranks;
  * the grid is at most one block per SM, so all blocks are resident and every phase-1 block finishes.
  *
@@ -323,10 +324,27 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   const long long w0 = (long long)blockIdx.x * (VSI8_NT / 32) + (threadIdx.x >> 5);
   const long long nw = (long long)gridDim.x * (VSI8_NT / 32);
   const int o0 = 16 * lane, o1 = 512 + 16 * lane;  // this lane's two runs within a unit
-  // push
-  for (long long u = (a.skip & 1) ? nu : w0; u < nu; u += nw) {
+  const long long mb = a.ownb[me], mn = a.ownb[me + 1] - a.ownb[me];  // this rank's stretch: first unit, units
+  // This warp's items among cnt: dealt across the grid by warp (order 0), or each block one contiguous stretch with its
+  // warps side by side (order 1: a block writes one long run, as NCCL's channels do).
+  auto span = [&](long long cnt, long long& j0, long long& j1, long long& js) {
+    if (a.order) {
+      const long long per = (cnt + gridDim.x - 1) / gridDim.x, b0 = (long long)blockIdx.x * per;
+      j0 = b0 + (threadIdx.x >> 5);
+      j1 = b0 + per < cnt ? b0 + per : cnt;
+      js = VSI8_NT / 32;
+    } else {
+      j0 = w0;
+      j1 = cnt;
+      js = nw;
+    }
+  };
+  long long j0, j1, js;
+  // push: the units other ranks own
+  span((a.skip & 1) ? 0 : nu - mn, j0, j1, js);
+  for (long long j = j0; j < j1; j += js) {
+    const long long u = j < mb ? j : j + mn;
     const int o = vsOwner(a, u);
-    if (o == me) continue;
     float v[32];
     vsLoad16<T>(in + u * VSI8_UNIT + o0, v);
     vsLoad16<T>(in + u * VSI8_UNIT + o1, v + 16);
@@ -346,7 +364,9 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     while (vsLdAcquire(ctl + VSI8_RS + threadIdx.x) < e) {
     }
   __syncthreads();
-  for (long long u = (a.skip & 2) ? a.ownb[me + 1] : a.ownb[me] + w0; u < a.ownb[me + 1]; u += nw) {
+  span((a.skip & 2) ? 0 : mn, j0, j1, js);
+  for (long long j = j0; j < j1; j += js) {
+    const long long u = mb + j;
     float s[32];
     vsLoad16<T>(in + u * VSI8_UNIT + o0, s);
     vsLoad16<T>(in + u * VSI8_UNIT + o1, s + 16);
@@ -382,8 +402,9 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     while (vsLdAcquire(ctl + VSI8_AG + threadIdx.x) < e) {
     }
   __syncthreads();
-  for (long long u = (a.skip & 4) ? nu : w0; u < nu; u += nw) {
-    if (vsOwner(a, u) == me) continue;
+  span((a.skip & 4) ? 0 : nu - mn, j0, j1, js);
+  for (long long j = j0; j < j1; j += js) {
+    const long long u = j < mb ? j : j + mn;
     uint4 q0, q1;
     vsGetB<BITS>(vsSum(a, me) + u * UB, lane, q0, q1);
     float v[32];
