@@ -554,7 +554,15 @@ static void groupCleanup(struct ncclComm** groupCommHeadPtr,
           ncclIntruQueue<ncclTaskRma, &ncclTaskRma::next>* tmpRmaQueues = comm->planner.rmaTaskQueues;
           int numRmaCtx = comm->config.numRmaCtx;
 
-          memset(&comm->planner, 0, sizeof(comm->planner));
+          if (ncclVramshareLeanPlanner()) {
+            // VRAMShare fork: everything but wipPlan and its dirty mask, which the next plan clears where it was
+            // written (enqueue.cc, ncclLaunchPrepare).
+            char* base = (char*)&comm->planner;
+            memset(base, 0, (char*)&comm->planner.wipPlan - base);
+            memset(&comm->planner.planQueue, 0, base + sizeof(comm->planner) - (char*)&comm->planner.planQueue);
+          } else {
+            memset(&comm->planner, 0, sizeof(comm->planner));
+          }
 
           comm->planner.peers = tmp;
           if (comm->planner.peers != NULL) {

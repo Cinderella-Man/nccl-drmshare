@@ -557,6 +557,10 @@ struct ncclKernelPlanner {
       struct ncclIntruQueue<struct ncclProxyOp, &ncclProxyOp::enqNext> proxyOpQueue;
     } channels[MAXCHANNELS];
   } wipPlan;
+  // VRAMShare fork (NCCL_VRAMSHARE_LEAN_PLANNER): the wipPlan channels written since they were last cleared. Every
+  // other channel is all zero, so a new plan clears only these (enqueue.cc) and the group's reset keeps wipPlan
+  // (group.cc), instead of clearing all MAXCHANNELS channels each time (about 12 KB per call and communicator).
+  uint64_t vramshareWipDirty;
 
   //////////////////////////////////////////////////////////////////////////////
   // State for launching built plans:

@@ -153,6 +153,7 @@ ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan
     struct ncclProxyOp* q = ncclMemoryPoolAlloc<struct ncclProxyOp>(&comm->memPool_ncclProxyOp, &comm->memPermanent);
     *q = *op; // C++ struct assignment
     ncclIntruQueueEnqueue(&comm->planner.wipPlan.channels[op->channelId].proxyOpQueue, q);
+    comm->planner.vramshareWipDirty |= 1ull << op->channelId;  // VRAMShare fork: see ncclVramshareLeanPlanner
   }
   return ncclSuccess;
 }
@@ -164,6 +165,7 @@ void ncclAddWorkBatchToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan, 
                             int p2pEpoch, int p2pRound, bool newBatch) {
   size_t workSize = ncclDevWorkSize(workType);
   ncclKernelPlanner::WipPlan::Channel* chan = &comm->planner.wipPlan.channels[channelId];
+  comm->planner.vramshareWipDirty |= 1ull << channelId;  // VRAMShare fork: see ncclVramshareLeanPlanner
   // Conditions causing us to create a new blank batch.
   newBatch = (chan->workBatchQueue.tail == nullptr);
   struct ncclDevWorkBatch* batch = nullptr;
@@ -1794,6 +1796,19 @@ static void vramshareOneMsgSpread(struct ncclComm* comm, struct ncclTaskColl* in
   info->nMaxChannels = std::max<int>(info->nMaxChannels, need);
 }
 
+// VRAMShare fork: NCCL_VRAMSHARE_LEAN_PLANNER (default 1): the planner's work-in-progress plan is cleared channel by
+// channel, only where the last plans wrote (ncclKernelPlanner::vramshareWipDirty), and the group's reset leaves it to
+// the next plan: NCCL cleared all 64 channels twice per call (about 12 KB per communicator, 4.6 % of the host time of
+// a small all-reduce with one process for two GPUs). 0: NCCL's full clears.
+bool ncclVramshareLeanPlanner() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_LEAN_PLANNER");
+    v = (e && atoi(e) == 0) ? 0 : 1;
+  }
+  return v == 1;
+}
+
 // VRAMShare fork: NCCL_VRAMSHARE_FAST_ORDER (default 1): launches that follow each other on one user stream skip the
 // device stream's two waits (see struct ncclStrongStream in strongstream.h). 0: NCCL's own order every time.
 static bool vramshareFastOrder() {
@@ -1872,7 +1887,14 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       !ncclIntruQueueEmpty(&planner->collSymTaskQueue) || !ncclIntruQueueEmpty(&planner->collCeTaskQueue) ||
       planner->nTasksRma != 0) {
     do {
-      memset(&planner->wipPlan, 0, sizeof(planner->wipPlan));
+      if (ncclVramshareLeanPlanner()) {  // VRAMShare fork: only the channels the last plans wrote
+        for (uint64_t d = planner->vramshareWipDirty; d != 0; d &= d - 1)
+          memset(&planner->wipPlan.channels[__builtin_ctzll(d)], 0, sizeof(planner->wipPlan.channels[0]));
+        planner->vramshareWipDirty = 0;
+      } else {
+        memset(&planner->wipPlan, 0, sizeof(planner->wipPlan));
+        planner->vramshareWipDirty = 0;
+      }
 
       struct ncclKernelPlan* plan =
         ncclMemoryPoolAlloc<struct ncclKernelPlan>(&comm->memPool_ncclKernelPlan, &comm->memPermanent);
