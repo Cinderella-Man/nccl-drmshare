@@ -36,6 +36,7 @@
 #include "nvtx_payload_schemas.h"
 #include "utils.h"
 #include <mutex>
+#include <array>  // VRAMShare fork (vramshareAutoCut)
 #include "ce_coll.h"
 #include "nvtx.h"
 #include "os.h"
@@ -3067,13 +3068,167 @@ static void vramshareNote(ncclComm_t comm) {
   if (vramshareInternal || comm == NULL || vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == NULL) return;
   vramsharePending.push_back(comm);
 }
+// NCCL_VRAMSHARE_SPLIT_BYTES=auto: the cut chosen per machine by timing both lanes. Which lane is faster for calls
+// of a few MiB depends on the machine, and raw copies do not tell: on three RTX 3090s with one behind the chipset the
+// small lane in direct mode matched CUDA P2P at every size while the copy engines were 15 % slower at 6 MiB
+// (llama.cpp's prompts 1,722 tokens/s with the cut at 16 MiB, 1,583 with 4 MiB); on two RTX 3090s on the CPU's lanes
+// the copy engines were the faster lane from 4 MiB (direct mode tops out at 8.7 GB/s there), and on a Tesla V100 +
+// RTX 3090 on slow links too (2026-12-02). So once the companions exist, all-reduces of 8 MiB and 32 MiB run on each
+// lane (one untimed call connects it, then three and two timed), the ranks add their times up (an all-reduce, so
+// every rank decides alike), and the cut moves from 4 MiB only where the small lane clearly leads (below).
+// Any failure leaves 4 MiB. Collective: every rank of every communicator runs it, in order. Cost (RTX 3090s): the
+// connections the first calls would make move into init, so init takes 0.2-0.6 s longer, but a whole job that uses
+// both lanes takes 0-75 ms longer than with the cut set by hand, and llama.cpp's prompts run at the same speed.
+static void vramshareAutoCut(std::vector<ncclComm_t>& comms, std::vector<ncclComm_t>& small) {
+  const size_t sizes[2] = {(size_t)8 << 20, (size_t)32 << 20};
+  const int timed[2] = {3, 2};
+  const size_t n = comms.size();
+  int savedDev = -1;
+  cudaGetDevice(&savedDev);
+  std::vector<float*> sum(n, nullptr), buf(n, nullptr);
+  std::vector<cudaStream_t> st(n, nullptr);
+  std::vector<cudaEvent_t> e0(n, nullptr), e1(n, nullptr);
+  // per communicator: [small 8 MiB, large 8 MiB, small 32 MiB, large 32 MiB] in ms, then this rank's failures
+  std::vector<std::array<float, 5>> ms(n);
+  std::vector<char> go(n, 0);  // the communicators whose ranks all have what the timing needs
+  bool canSum = true;          // a stream and a buffer for the sums on every communicator of this rank
+  for (size_t i = 0; i < n; i++) {
+    ms[i].fill(0);
+    bool b = cudaSetDevice(comms[i]->cudaDev) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&st[i], cudaStreamNonBlocking) == cudaSuccess &&
+             cudaMalloc(&sum[i], 64) == cudaSuccess;
+    canSum = canSum && b;
+    if (!(b && cudaMalloc(&buf[i], sizes[1]) == cudaSuccess && cudaEventCreate(&e0[i]) == cudaSuccess &&
+          cudaEventCreate(&e1[i]) == cudaSuccess && cudaMemsetAsync(buf[i], 0, sizes[1], st[i]) == cudaSuccess))
+      ms[i][4] = 1;  // e.g. no room for the 32 MiB buffer: counted, and every rank of this communicator skips it
+    comms[i]->vramshareSplitBytes = 0;  // the large lane keeps every call while it is timed
+  }
+  // NCCL_VRAMSHARE_TEST_AUTOCUT_FAIL=<rank>[:late] (for the tests): that rank's setup, or with :late its timing,
+  // counts as failed; every rank must still end with the 4 MiB cut and none may wait.
+  const char* testFail = vramshareEnv("NCCL_VRAMSHARE_TEST_AUTOCUT_FAIL");
+  int failRank = testFail ? atoi(testFail) : -1;
+  bool failLate = testFail && strstr(testFail, ":late") != NULL;
+  for (size_t i = 0; i < n; i++)
+    if (!failLate && comms[i]->rank == failRank) ms[i][4] = 1;
+  // The ranks add up the five numbers per communicator on the small lane (an all-reduce, so every rank of a
+  // communicator gets the same sums and decides alike). A rank whose own CUDA calls failed still takes part, with its
+  // failure counted, so that no rank waits in a collective that another one left out; only a failed NCCL call (or a
+  // rank without even its stream: never seen) stops it there.
+  auto agree = [&](bool all) -> bool {
+    bool r = true;
+    for (size_t i = 0; r && i < n; i++)
+      if (all || go[i])
+        r = cudaSetDevice(comms[i]->cudaDev) == cudaSuccess &&
+            cudaMemcpyAsync(sum[i], ms[i].data(), sizeof(float) * 5, cudaMemcpyHostToDevice, st[i]) == cudaSuccess;
+    if (!r || ncclGroupStart() != ncclSuccess) return false;
+    for (size_t i = 0; i < n; i++)
+      if (all || go[i]) r = r && ncclAllReduce(sum[i], sum[i], 5, ncclFloat, ncclSum, small[i], st[i]) == ncclSuccess;
+    r = ncclGroupEnd() == ncclSuccess && r;
+    for (size_t i = 0; r && i < n; i++)
+      if (all || go[i])
+        r = cudaSetDevice(comms[i]->cudaDev) == cudaSuccess &&
+            cudaMemcpyAsync(ms[i].data(), sum[i], sizeof(float) * 5, cudaMemcpyDeviceToHost, st[i]) == cudaSuccess &&
+            cudaStreamSynchronize(st[i]) == cudaSuccess;
+    return r;
+  };
+  // one lane, one size: `connect` calls, then `count` timed ones; per communicator the average in ms. false: a failed
+  // NCCL call; a failed CUDA call is only counted.
+  auto run = [&](int lane, size_t bytes, int connect, int count, int slot) -> bool {
+    for (int k = 0; k < connect + count; k++) {
+      if (k == connect)
+        for (size_t i = 0; i < n; i++)
+          if (go[i] &&
+              (cudaSetDevice(comms[i]->cudaDev) != cudaSuccess || cudaEventRecord(e0[i], st[i]) != cudaSuccess))
+            ms[i][4] = 1;
+      if (ncclGroupStart() != ncclSuccess) return false;
+      bool r = true;
+      for (size_t i = 0; i < n; i++)
+        if (go[i])
+          r = r && ncclAllReduce(buf[i], buf[i], bytes / sizeof(float), ncclFloat, ncclSum, lane ? comms[i] : small[i],
+                                 st[i]) == ncclSuccess;
+      if (ncclGroupEnd() != ncclSuccess || !r) return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+      float t = 0;
+      if (!go[i]) continue;
+      if (cudaSetDevice(comms[i]->cudaDev) != cudaSuccess || cudaEventRecord(e1[i], st[i]) != cudaSuccess ||
+          cudaEventSynchronize(e1[i]) != cudaSuccess || cudaEventElapsedTime(&t, e0[i], e1[i]) != cudaSuccess)
+        ms[i][4] = 1;
+      else
+        ms[i][slot] = t / count;
+    }
+    return true;
+  };
+  // First every rank says whether it is ready, then 8 MiB on both lanes (one untimed call each connects it), then
+  // 32 MiB, then the sums. Every rank of a communicator runs the same calls in the same order (a call one rank left
+  // out would leave the others waiting), so 32 MiB runs even where 8 MiB already decided.
+  bool nccl = canSum && agree(true);
+  for (size_t i = 0; i < n; i++) go[i] = nccl && ms[i][4] == 0;
+  for (int lane = 0; nccl && lane < 2; lane++) nccl = run(lane, sizes[0], 1, timed[0], lane);
+  for (int lane = 0; nccl && lane < 2; lane++) nccl = run(lane, sizes[1], 0, timed[1], 2 + lane);
+  for (size_t i = 0; i < n; i++)
+    if (failLate && go[i] && comms[i]->rank == failRank) ms[i][4] = 1;
+  nccl = nccl && agree(false);
+  for (size_t i = 0; i < n; i++) {
+    bool ok = nccl && go[i] && ms[i][4] == 0;
+    size_t cut = (size_t)4 << 20;
+    const char* why = "the timing failed, the usual cut";
+    // The cut stays at 4 MiB unless the small lane is 8 % faster at 8 MiB: where the two lanes time about the same
+    // the copy engines are the better lane in a real program (V100 + RTX 3090: the lanes within 2 % at 5 and 8 MiB in
+    // f32 and bf16, yet llama.cpp's prompts, bf16 all-reduces of 5 MiB, 8 % slower on the small lane), and only a
+    // clear lead held up (three RTX 3090s with the chipset card: the small lane 13-19 % faster at 8 MiB, the prompts
+    // 8.6 % faster on it). When the small lane leads, the copy engines take only the calls from where the two lanes'
+    // times cross (each lane a line through its 8 and 32 MiB times), rounded down to a power of two from 8 to 32 MiB,
+    // and none when they are not 3 % faster at 32 MiB.
+    double mib = 0;  // where the lines cross, MiB
+    if (ok && ms[i][0] >= 0.92f * ms[i][1]) {
+      why = "the small lane is not 8 % faster at 8 MiB";
+    } else if (ok && ms[i][3] < 0.97f * ms[i][2]) {
+      // per MiB (b) and fixed (a), small lane (s) and copy engines (c)
+      double bs = (ms[i][2] - ms[i][0]) / 24.0, bc = (ms[i][3] - ms[i][1]) / 24.0;
+      double as = ms[i][0] - 8 * bs, ac = ms[i][1] - 8 * bc;
+      mib = (ac - as) / (bs - bc);  // bc < bs here: slower at 8 MiB and faster at 32 MiB
+      cut = (size_t)8 << 20;
+      while (cut < ((size_t)32 << 20) && (double)(cut << 1) <= mib * (1 << 20)) cut <<= 1;
+      why = "the small lane leads at 8 MiB; the copy engines from where the two lanes' times cross";
+    } else if (ok) {
+      cut = SIZE_MAX;
+      why = "the small lane leads at 8 MiB and the copy engines are not 3 % faster at 32 MiB: every call on it";
+    }
+    comms[i]->vramshareSplitBytes = cut;
+    float r = (float)comms[i]->nRanks;
+    char cutText[32] = "none", at[48] = "";
+    if (cut != SIZE_MAX) snprintf(cutText, sizeof(cutText), "%zu MiB", cut >> 20);
+    if (mib > 0) snprintf(at, sizeof(at), ", at %.1f MiB", mib);
+    if (comms[i]->rank == 0 && ok)
+      INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: NCCL_VRAMSHARE_SPLIT_BYTES=auto: 8 MiB %.1f us on the small lane, "
+           "%.1f us on the copy engines; 32 MiB %.1f / %.1f us (averages over the ranks): cut %s (%s%s)",
+           1000 * ms[i][0] / r, 1000 * ms[i][1] / r, 1000 * ms[i][2] / r, 1000 * ms[i][3] / r, cutText, why, at);
+    if (comms[i]->rank == 0 && !ok)
+      WARN("NCCL_VRAMSHARE_SPLIT_BYTES=auto: timing the lanes failed (%s, %.0f rank(s) without what it needs); the cut "
+           "stays at 4 MiB", nccl ? "CUDA" : "NCCL", ms[i][4]);
+  }
+  for (size_t i = 0; i < n; i++) {
+    cudaSetDevice(comms[i]->cudaDev);
+    if (st[i]) cudaStreamSynchronize(st[i]);
+    if (buf[i]) cudaFree(buf[i]);
+    if (sum[i]) cudaFree(sum[i]);
+    if (e0[i]) cudaEventDestroy(e0[i]);
+    if (e1[i]) cudaEventDestroy(e1[i]);
+    if (st[i]) cudaStreamDestroy(st[i]);
+  }
+  (void)cudaGetLastError();
+  if (savedDev >= 0) cudaSetDevice(savedDev);
+}
+
 ncclResult_t ncclVramshareFinish() {
   if (vramshareInternal || ncclGroupDepth != 0 || vramsharePending.empty()) return ncclSuccess;
   std::vector<ncclComm_t> comms;
   comms.swap(vramsharePending);
   const char* s = vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES");
   if (s == NULL) return ncclSuccess;
-  size_t split = strtoull(s, NULL, 0);
+  bool autoCut = strcmp(s, "auto") == 0;  // vramshareAutoCut below; 4 MiB until it has timed the lanes
+  size_t split = autoCut ? ((size_t)4 << 20) : strtoull(s, NULL, 0);
   for (ncclComm_t c : comms) {
     if (c->initState != ncclSuccess || c->nRanks < 2 || !c->config.blocking) {
       INFO(NCCL_INIT, "NCCL_VRAMSHARE_SPLIT_BYTES: no companion (init state %d, %d ranks, blocking %d)", (int)c->initState,
@@ -3138,6 +3293,12 @@ ncclResult_t ncclVramshareFinish() {
           for (int f = 0; f < NCCL_NUM_TUNING_FUNCTIONS; f++) comms[i]->tuningContext.enabled[t][f] = 0;
       }
     }
+  }
+  if (autoCut) {
+    vramshareInternal = 1;  // its own groups do not finish anything here
+    vramshareAutoCut(comms, small);
+    vramshareInternal = 0;
+    split = comms[0]->vramshareSplitBytes;
   }
   INFO(NCCL_INIT, "NCCL_VRAMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); calls below go through %s, from there through the "
        "large lane", split, comms.size(),
