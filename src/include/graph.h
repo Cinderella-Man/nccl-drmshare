@@ -158,6 +158,8 @@ ncclResult_t ncclTopoGetDevNodes(struct ncclTopoSystem* system, int64_t baseId, 
 extern const char* topoPathTypeStr[];
 // VRAMShare fork: P2P reads for this pair (paths.cc)
 int ncclTopoVramshareP2pRead(struct ncclComm* comm, int rank1, int rank2);
+// VRAMShare fork: channels for a two-rank CUDA P2P communicator on PCIe (sm_86), 0 = NCCL's count; tuning/cost_model.cc
+int ncclVramshareP2pChannels(struct ncclComm* comm);
 
 // Init search. Needs to be done before calling ncclTopoCompute
 ncclResult_t ncclTopoSearchInit(struct ncclTopoSystem* system);

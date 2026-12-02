@@ -877,6 +877,7 @@ struct ncclComm {
   // VRAMShare fork: P2P reads for every pair (ncclTopoVramshareP2pRead in graph/paths.cc): 0 not decided, 1 writes,
   // 2 reads.
   int vramshareP2pRead;
+  int vramshareLl128Channels;  // VRAMShare fork: LL128's channel cap when the fork set up more channels (0 = none)
   // VRAMShare fork: the tuning results of recent calls (ncclGetAlgoInfo in enqueue.cc), keyed by every input the
   // tuning reads, so a call like the previous one skips the cost model (NCCL_VRAMSHARE_TUNING_CACHE).
   struct vramshareTuneEntry {

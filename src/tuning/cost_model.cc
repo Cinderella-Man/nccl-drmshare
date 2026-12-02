@@ -138,23 +138,28 @@ static double vramshareLl128Setting(const char* name, double def) {
   return e && *e ? strtod(e, nullptr) : def;
 }
 
+// The test LL128 and the channel count share: every rank sm_86, one node, a PCIe path, every pair over CUDA P2P
+// (NCCL_P2P_DISABLE and NCCL_P2P_LEVEL respected), VRAMShare's own transport off. NULL when it holds, else why not.
+static const char* vramshareP2pPcieWhyNot(struct ncclComm* comm) {
+  if (ncclParamVramshareTransport()) return "VRAMShare's transport is on";
+  if (comm->nNodes != 1) return "more than one node";
+  if (!(comm->minCompCap == 86 && comm->maxCompCap == 86)) return "not every GPU is sm_86";
+  if (comm->graphs[NCCL_ALGO_RING].typeIntra <= PATH_NVB) return "an NVLink path (NVIDIA's rule applies)";
+  for (int a = 0; a < comm->nRanks; a++) {
+    for (int b = a + 1; b < comm->nRanks; b++) {
+      int p2p = 0;
+      if (ncclTopoCheckP2p(comm, comm->topo, a, b, &p2p, nullptr, nullptr, nullptr, nullptr) != ncclSuccess || !p2p)
+        return "a pair does not go over CUDA P2P";
+    }
+  }
+  return nullptr;
+}
+
 int ncclVramshareLl128Pcie(struct ncclComm* comm) {
   if (comm->vramshareLl128Pcie) return comm->vramshareLl128Pcie == 2;
   int on = vramshareLl128Setting("NCCL_VRAMSHARE_LL128", 1) != 0;
-  int ok = on;
-  const char* why = "NCCL_VRAMSHARE_LL128=0";
-  if (ok && ncclParamVramshareTransport()) { ok = 0; why = "VRAMShare's transport is on"; }
-  if (ok && comm->nNodes != 1) { ok = 0; why = "more than one node"; }
-  if (ok && !(comm->minCompCap == 86 && comm->maxCompCap == 86)) { ok = 0; why = "not every GPU is sm_86"; }
-  if (ok && comm->graphs[NCCL_ALGO_RING].typeIntra <= PATH_NVB) { ok = 0; why = "an NVLink path (NVIDIA's rule applies)"; }
-  for (int a = 0; ok && a < comm->nRanks; a++) {
-    for (int b = a + 1; ok && b < comm->nRanks; b++) {
-      int p2p = 0;
-      if (ncclTopoCheckP2p(comm, comm->topo, a, b, &p2p, nullptr, nullptr, nullptr, nullptr) != ncclSuccess || !p2p) {
-        ok = 0; why = "a pair does not go over CUDA P2P";
-      }
-    }
-  }
+  const char* why = on ? vramshareP2pPcieWhyNot(comm) : "NCCL_VRAMSHARE_LL128=0";
+  int ok = why == nullptr;
   comm->vramshareLl128Pcie = ok ? 2 : 1;
   if (ok)
     INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 allowed over CUDA P2P on PCIe (sm_86), priced at %.1f us "
@@ -162,6 +167,26 @@ int ncclVramshareLl128Pcie(struct ncclComm* comm) {
   else if (on)
     INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 over PCIe not used: %s", why);
   return ok;
+}
+
+// VRAMShare fork: channels set up for a two-rank communicator over CUDA P2P on PCIe (sm_86). With 8 channels instead
+// of NCCL's 2, two RTX 3090s on CPU lanes (Ryzen 9 5900X, X570, 2026-12-02) moved 5-6 % more from 2 MiB (128 MiB:
+// 11.16 against 10.53 GB/s), the same with NVIDIA's own NCCL (NCCL_MIN_NCHANNELS=8); small calls were unchanged, since
+// NCCL still runs them on fewer. Applied only where the LL128 test holds and only for two ranks; a user's own
+// NCCL_MIN_NCHANNELS or NCCL_MIN_CTAS wins. NCCL_VRAMSHARE_P2P_CHANNELS: the count (default 8, 0 = NCCL's).
+int ncclVramshareP2pChannels(struct ncclComm* comm) {
+  int n = (int)vramshareLl128Setting("NCCL_VRAMSHARE_P2P_CHANNELS", 8);
+  if (n <= 0 || comm->nRanks != 2) return 0;
+  if (getenv("NCCL_MIN_NCHANNELS") || getenv("NCCL_MIN_NRINGS") || getenv("NCCL_MIN_CTAS")) return 0;
+  const char* why = vramshareP2pPcieWhyNot(comm);
+  if (why) {
+    INFO(NCCL_INIT, "VRAMShare fork: NCCL's channel count kept: %s", why);
+    return 0;
+  }
+  if (n > MAXCHANNELS) n = MAXCHANNELS;
+  INFO(NCCL_INIT, "VRAMShare fork: %d channels set up for two ranks over CUDA P2P on PCIe (NCCL_VRAMSHARE_P2P_CHANNELS=0: "
+       "NCCL's count)", n);
+  return n;
 }
 
 double ncclVramshareLl128BaseLat() { return vramshareLl128Setting("NCCL_VRAMSHARE_LL128_BASE_LAT", 11.0); }
