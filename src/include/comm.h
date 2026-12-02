@@ -874,6 +874,9 @@ struct ncclComm {
   // VRAMShare fork: LL128 over CUDA P2P on PCIe (ncclVramshareLl128Pcie in tuning/cost_model.cc): 0 not decided yet,
   // 1 not used, 2 allowed and priced from measurements.
   int vramshareLl128Pcie;
+  // VRAMShare fork: P2P reads for every pair (ncclTopoVramshareP2pRead in graph/paths.cc): 0 not decided, 1 writes,
+  // 2 reads.
+  int vramshareP2pRead;
   // VRAMShare fork: the tuning results of recent calls (ncclGetAlgoInfo in enqueue.cc), keyed by every input the
   // tuning reads, so a call like the previous one skips the cost model (NCCL_VRAMSHARE_TUNING_CACHE).
   struct vramshareTuneEntry {

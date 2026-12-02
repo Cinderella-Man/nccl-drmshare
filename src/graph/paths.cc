@@ -484,6 +484,45 @@ ncclResult_t ncclTopoCheckMNNVL(struct ncclComm* comm, struct ncclPeerInfo* info
   return ncclSuccess;
 }
 
+// VRAMShare fork: P2P reads when every pair qualifies (NCCL_VRAMSHARE_P2P_READ, default 1; NCCL_P2P_READ_ENABLE still
+// decides when set). NVIDIA reads only over NVLink on A100. On AMD CPU lanes reads are faster than writes (two RTX
+// 3090s at PCIe 4.0 x8 on a Ryzen 9 5900X: 64 MiB all-reduce 10.5 against 8.9 GB/s), but slower through the X570
+// chipset (-42 %) and across an EPYC's root complexes (-45 % on llama.cpp prompts in an outside report), so the global
+// switch helps one machine and hurts the next. A pair qualifies when both GPUs are sm_86, the CPU is AMD, the pair
+// shares one host bridge (PATH_PHB: not NODE, not SYS, not behind a PCI switch) and the path runs at 12 GB/s or more
+// in NCCL's topology (x8 Gen4 or better on both: no chipset slot). Reads only when EVERY pair of the communicator
+// qualifies: on three RTX 3090s with one behind the chipset, reads between the two fast cards and writes on the
+// chipset's hops were 16 % slower than writes everywhere (2-64 MiB), so mixing loses. Symmetric, decided once.
+static int vramshareP2pReadPair(struct ncclComm* comm, int rank1, int rank2) {
+  int g1, g2;
+  if (ncclTopoRankToIndex(comm->topo, rank1, &g1, false) != ncclSuccess ||
+      ncclTopoRankToIndex(comm->topo, rank2, &g2, false) != ncclSuccess) return 0;
+  struct ncclTopoNode* n1 = comm->topo->nodes[GPU].nodes + g1;
+  struct ncclTopoNode* n2 = comm->topo->nodes[GPU].nodes + g2;
+  if (n1->gpu.cudaCompCap != 86 || n2->gpu.cudaCompCap != 86) return 0;
+  struct ncclTopoLinkList* path = n1->paths[GPU] + g2;
+  return path->type == PATH_PHB && path->bw >= 12.0;
+}
+
+int ncclTopoVramshareP2pRead(struct ncclComm* comm, int rank1, int rank2) {
+  if (comm->vramshareP2pRead) return comm->vramshareP2pRead == 2;
+  const char* e = getenv("NCCL_VRAMSHARE_P2P_READ");
+  int ok = !(e && *e && atoi(e) == 0) && comm->cpuVendor == NCCL_TOPO_CPU_VENDOR_AMD && comm->topo != nullptr &&
+           comm->nNodes == 1;
+  int bad1 = -1, bad2 = -1;
+  for (int a = 0; ok && a < comm->nRanks; a++)
+    for (int b = a + 1; ok && b < comm->nRanks; b++)
+      if (!vramshareP2pReadPair(comm, a, b)) { ok = 0; bad1 = a; bad2 = b; }
+  comm->vramshareP2pRead = ok ? 2 : 1;
+  if (ok)
+    INFO(NCCL_INIT | NCCL_P2P, "VRAMShare fork: P2P reads (every pair on one host bridge at x8 Gen4 or better, AMD; "
+         "NCCL_VRAMSHARE_P2P_READ=0: writes)");
+  else if (bad1 >= 0)
+    INFO(NCCL_INIT | NCCL_P2P, "VRAMShare fork: P2P writes: ranks %d and %d do not qualify for reads", bad1, bad2);
+  (void)rank1; (void)rank2;
+  return ok;
+}
+
 NCCL_PARAM(NetGdrRead, "NET_GDR_READ", -2);
 int ncclTopoUserGdrLevel = -1;
 const char* ncclTopoGdrModeStr[ncclTopoGdrModeNum] = {"Disabled", "Default", "PCI"};

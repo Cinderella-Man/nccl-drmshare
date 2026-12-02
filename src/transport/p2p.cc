@@ -343,6 +343,7 @@ NCCL_PARAM(P2pDirectDisable, "P2P_DIRECT_DISABLE", 0);
 #define P2P_SAME_PID(MYINFO, PEERINFO) \
   ((MYINFO->hostHash == PEERINFO->hostHash) && (MYINFO->pidHash == PEERINFO->pidHash))
 
+
 static ncclResult_t p2pGetInfo(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2, int* read,
                                int* intermediateRank) {
   int p2p;
@@ -352,6 +353,7 @@ static ncclResult_t p2pGetInfo(struct ncclComm* comm, struct ncclPeerInfo* info1
 
   int readEnable = ncclParamP2pReadEnable();
   if (readEnable != -2) *read = readEnable;
+  else if (!*read) *read = ncclTopoVramshareP2pRead(comm, info1->rank, info2->rank);
   return ncclSuccess;
 }
 
