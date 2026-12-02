@@ -28,6 +28,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
   volatile uint64_t* sendConnHeadPtr = NULL;
   uint64_t sendConnHead;
   uint64_t sendConnHeadCache; // Cache last seen value
+  uint64_t sendConnHeadFresh = 0; // VRAMShare fork: the head read at load, waited for only once the cache runs out
 
   // Avoid zero-length arrays while keeping the logical fan sizes unchanged.
   uint64_t recvStep[MaxRecv ? MaxRecv : 1];
@@ -67,6 +68,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
   inline __device__ void waitSend(int nbytes) {
     if (sendConnHeadPtr) {
       int spins = 0;
+      // VRAMShare fork: the head read at load (sendConnHeadFresh) before polling; 0 without the head cache.
+      if (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1 && sendConnHeadFresh > sendConnHeadCache) sendConnHeadCache = sendConnHeadFresh;
       while (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1) {
         sendConnHeadCache = *sendConnHeadPtr;
         if (checkAbort(abort, 1, spins)) break;
@@ -333,7 +336,15 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
       // only moves head forward (every protocol on the connection), so it is a safe lower bound, and waitSend reads the
       // real head only once the buffer may be full: through system RAM and with VRAMShare's direct mode the head lives
       // in host memory, and NCCL's read here made every kernel wait one PCIe round trip before its first send.
-      sendConnHeadCache = ncclShmem.comm.vramshareHeadCache ? sendConn->vsHeadSeen : *sendConnHeadPtr;
+      // The real head is still read here, but nothing waits for it until the cached value runs out (a load stalls
+      // only where its value is first used): over CUDA P2P the head is local and NCCL's read cost little, and a stale
+      // cache alone made longer calls poll in the middle (0.1-0.3 us at 8-64 KiB, 2026-12-02 02:52).
+      if (ncclShmem.comm.vramshareHeadCache) {
+        sendConnHeadCache = sendConn->vsHeadSeen;
+        sendConnHeadFresh = *sendConnHeadPtr;
+      } else {
+        sendConnHeadCache = *sendConnHeadPtr;
+      }
       sendConnHead = sendConn->step;
       sendConnFifo = sendConn->connFifo;
     }
@@ -373,7 +384,7 @@ public:
   __device__ ~Primitives() {
     // Save steps for the next operation
     if (tid >= nthreads - WARP_SIZE && wid < fan.nrecv()) recvConn->step = recvConnHead;
-    if (tid < fan.nsend()) { sendConn->step = sendConnHead; sendConn->vsHeadSeen = sendConnHeadCache; }
+    if (tid < fan.nsend()) { sendConn->step = sendConnHead; sendConn->vsHeadSeen = sendConnHeadFresh > sendConnHeadCache ? sendConnHeadFresh : sendConnHeadCache; }
     // Ensure all steps written back
     barrier();
   }
