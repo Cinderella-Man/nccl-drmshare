@@ -300,6 +300,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
+  NCCLCHECK(ncclVramshareOneShotFree(comm));  // VRAMShare fork: the two-rank one-shot all-reduce's buffers
 
   if (comm->symmetricSupport) {
     NCCLCHECK(ncclSymkFinalize(comm));

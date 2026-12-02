@@ -12,7 +12,7 @@
  * host), and never reach NCCL's planner. NCCL_VRAMSHARE_ONESHOT=0 turns it off. Every rank must use the same settings;
  * the setup compares them and leaves the path off on both ranks if they differ.
  *
- * Not freed at communicator destruction (a few MiB per communicator; an experiment).
+ * Freed at communicator destruction (ncclVramshareOneShotFree, from commFree), as the P2P transport frees its buffers.
  *************************************************************************/
 
 #include "comm.h"
@@ -109,7 +109,8 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
     return ncclSuccess;
   }
   void* peerPtr = nullptr;
-  if (pe->hostHash == me->hostHash && pe->pidHash == me->pidHash) {
+  int samePid = pe->hostHash == me->hostHash && pe->pidHash == me->pidHash;
+  if (samePid) {
     if (ncclCuMemEnable()) {
       NCCLCHECK(ncclCuMemAllocAddr(&peerPtr, &pe->desc.memHandle, pe->size));
       CUCHECK(cuMemRelease(pe->desc.memHandle));
@@ -138,12 +139,34 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
   os->nThreads = me->nThreads;
   os->reads = me->reads;
   os->readMin = me->readMin;
+  os->samePid = samePid;
   comm->vramshareOneShot = os;
   if (comm->rank == 0)
     INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: one-shot all-reduce over CUDA P2P from %zu to %zu bytes, %s (%s, %d "
          "threads, %zu KiB per block region; NCCL_VRAMSHARE_ONESHOT=0: off)", os->minBytes, os->maxBytes,
          os->reads ? "reading from NCCL_VRAMSHARE_ONESHOT_READ_MIN" : "pushing", os->blocks ? "fixed blocks" : "blocks by size",
          os->nThreads, region / 1024);
+  return ncclSuccess;
+}
+
+ncclResult_t ncclVramshareOneShotFree(struct ncclComm* comm) {
+  struct ncclVramshareOneShot* os = comm->vramshareOneShot;
+  if (os == nullptr) return ncclSuccess;
+  comm->vramshareOneShot = nullptr;
+  int dev = -1;
+  CUDACHECK(cudaGetDevice(&dev));
+  if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
+  // The kernels run on the callers' streams, not NCCL's: wait for everything on this card before the buffers go.
+  CUDACHECK(cudaDeviceSynchronize());
+  if (ncclCuMemEnable()) {
+    if (os->samePid) NCCLCHECK(ncclCuMemFreeAddr(os->peer, comm->memManager));
+    else NCCLCHECK(ncclCudaFree(os->peer, comm->memManager));
+  } else if (!os->samePid) {
+    CUDACHECK(cudaIpcCloseMemHandle(os->peer));
+  }
+  NCCLCHECK(ncclCudaFree(os->mine, comm->memManager));
+  if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
+  free(os);
   return ncclSuccess;
 }
 
