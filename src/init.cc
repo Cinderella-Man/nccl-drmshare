@@ -742,6 +742,11 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.abortFlag = comm->abortFlagDev;
   tmpCommAndChans.comm.isAllNvlink = comm->isAllNvlink;
   tmpCommAndChans.comm.vramshareOneMsg = comm->vramshareOneMsg;  // VRAMShare fork
+  {  // VRAMShare fork: NCCL_VRAMSHARE_HEAD_CACHE (default 1): an LL sender starts from the head value the previous
+     // kernel saw on the connection instead of reading the head at every kernel start (prims_ll.h). 0: NCCL's read.
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_HEAD_CACHE");
+    tmpCommAndChans.comm.vramshareHeadCache = (e && atoi(e) == 0) ? 0 : 1;
+  }
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     tmpCommAndChans.comm.buffSizes[p] = comm->buffSizes[p];
   }

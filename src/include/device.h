@@ -117,6 +117,7 @@ struct ncclConnInfo {
   struct ncclConnFifo* connFifo; // Used for GPU - Proxy communication
 
   uint64_t step;      // Keep where we are
+  uint64_t vsHeadSeen; // VRAMShare fork: the last head value an LL sender saw on this connection (prims_ll.h)
   uint64_t llLastCleaning;
   ncclNetDeviceHandle_t netDeviceHandle;
 };
@@ -459,6 +460,7 @@ struct ncclKernelComm {
   bool p2pCrossClique;
   int isAllNvlink;
   int vramshareOneMsg;  // VRAMShare fork: ncclComm::vramshareOneMsg (bytes per channel, 0: off)
+  int vramshareHeadCache;  // VRAMShare fork: NCCL_VRAMSHARE_HEAD_CACHE (prims_ll.h, loadSendSync)
 
   int* denseToUserRank;
 
