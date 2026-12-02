@@ -155,15 +155,22 @@ static const char* vramshareP2pPcieWhyNot(struct ncclComm* comm) {
   return nullptr;
 }
 
+// LL128 relies on each 128-byte line arriving whole over the PCIe path; that was checked on AMD hosts only (the X570
+// above), so by default only there. NCCL_VRAMSHARE_LL128=2 allows it on any host (to check another board with the
+// release tests), 0 turns it off.
 int ncclVramshareLl128Pcie(struct ncclComm* comm) {
   if (comm->vramshareLl128Pcie) return comm->vramshareLl128Pcie == 2;
-  int on = vramshareLl128Setting("NCCL_VRAMSHARE_LL128", 1) != 0;
+  int setting = (int)vramshareLl128Setting("NCCL_VRAMSHARE_LL128", 1);
+  int on = setting != 0;
   const char* why = on ? vramshareP2pPcieWhyNot(comm) : "NCCL_VRAMSHARE_LL128=0";
+  if (why == nullptr && setting == 1 && comm->cpuVendor != NCCL_TOPO_CPU_VENDOR_AMD)
+    why = "not an AMD host (checked on AMD only; NCCL_VRAMSHARE_LL128=2 allows it)";
   int ok = why == nullptr;
   comm->vramshareLl128Pcie = ok ? 2 : 1;
   if (ok)
-    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 allowed over CUDA P2P on PCIe (sm_86), priced at %.1f us "
-         "fixed (NCCL_VRAMSHARE_LL128=0: NVIDIA's rule)", ncclVramshareLl128BaseLat());
+    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 allowed over CUDA P2P on PCIe (sm_86%s), priced at %.1f us "
+         "fixed (NCCL_VRAMSHARE_LL128=0: NVIDIA's rule)", setting == 1 ? ", AMD host" : ", any host",
+         ncclVramshareLl128BaseLat());
   else if (on)
     INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 over PCIe not used: %s", why);
   return ok;
