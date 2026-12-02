@@ -11,6 +11,7 @@
 #include "platforms/platforms.h"
 #include "comm.h"
 #include "cudawrap.h"
+#include "transport.h"  // VRAMShare fork: ncclParamVramshareTransport
 
 // Parse a map of prefixes to a list of elements. The first prefix is
 // optional and, if not present, the list of elements will be applied
@@ -121,6 +122,49 @@ fail:
 }
 
 NCCL_PARAM(Ll128C2c, "LL128_C2C", 1);
+
+// VRAMShare fork: LL128 over CUDA P2P on PCIe for RTX 30 class GPUs (sm_86).
+// NVIDIA keeps LL128 to NVLink-class paths, since it needs each 128-byte line (15 data words, one flag word) to arrive
+// whole. On a Ryzen 9 5900X / X570 with three RTX 3090s (two on CPU lanes, one behind the chipset), 2026-12-02, it
+// did: grouptest 3,735-3,755 mixed all-reduces to 16 MiB (4.4-6.2 billion elements, 0 wrong) and ranks bit-identical,
+// on every pair and on all three. There it is the fastest protocol from about 96 KiB to 512 KiB: -7 to -8 % on the CPU
+// pair, -13 % through the chipset, -15 to -22 % on three ranks at 128-256 KiB. NCCL's model prices it too high on PCIe
+// (fitted: about 11 us of fixed cost against the 14 assumed), so with LL128 merely allowed it is never chosen on two
+// ranks. Here: allowed, and priced from those measurements, only when every rank is sm_86, on one node, every pair
+// goes over CUDA P2P (NCCL_P2P_DISABLE and NCCL_P2P_LEVEL respected) on a PCIe path, and VRAMShare's own transport is
+// off. NCCL_VRAMSHARE_LL128=0 restores NVIDIA's rule; NCCL_VRAMSHARE_LL128_BASE_LAT (default 11.0, us) the price.
+static double vramshareLl128Setting(const char* name, double def) {
+  const char* e = getenv(name);
+  return e && *e ? strtod(e, nullptr) : def;
+}
+
+int ncclVramshareLl128Pcie(struct ncclComm* comm) {
+  if (comm->vramshareLl128Pcie) return comm->vramshareLl128Pcie == 2;
+  int on = vramshareLl128Setting("NCCL_VRAMSHARE_LL128", 1) != 0;
+  int ok = on;
+  const char* why = "NCCL_VRAMSHARE_LL128=0";
+  if (ok && ncclParamVramshareTransport()) { ok = 0; why = "VRAMShare's transport is on"; }
+  if (ok && comm->nNodes != 1) { ok = 0; why = "more than one node"; }
+  if (ok && !(comm->minCompCap == 86 && comm->maxCompCap == 86)) { ok = 0; why = "not every GPU is sm_86"; }
+  if (ok && comm->graphs[NCCL_ALGO_RING].typeIntra <= PATH_NVB) { ok = 0; why = "an NVLink path (NVIDIA's rule applies)"; }
+  for (int a = 0; ok && a < comm->nRanks; a++) {
+    for (int b = a + 1; ok && b < comm->nRanks; b++) {
+      int p2p = 0;
+      if (ncclTopoCheckP2p(comm, comm->topo, a, b, &p2p, nullptr, nullptr, nullptr, nullptr) != ncclSuccess || !p2p) {
+        ok = 0; why = "a pair does not go over CUDA P2P";
+      }
+    }
+  }
+  comm->vramshareLl128Pcie = ok ? 2 : 1;
+  if (ok)
+    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 allowed over CUDA P2P on PCIe (sm_86), priced at %.1f us "
+         "fixed (NCCL_VRAMSHARE_LL128=0: NVIDIA's rule)", ncclVramshareLl128BaseLat());
+  else if (on)
+    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: LL128 over PCIe not used: %s", why);
+  return ok;
+}
+
+double ncclVramshareLl128BaseLat() { return vramshareLl128Setting("NCCL_VRAMSHARE_LL128_BASE_LAT", 11.0); }
 
 static int isLL128Enabled(int minCompCap, int maxCompCap, int interType, int intraType, int nRanks, int func, int algo,
                           int minDriverVersion) {
@@ -409,7 +453,8 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
       // protoEnable[..] == 2 indicates that user did not set NCCL_PROTO=LL128 explicitly.
       if (f < NCCL_NUM_FUNCTIONS && proto == NCCL_PROTO_LL128 && protoEnable[f * NCCL_NUM_PROTOCOLS + proto] == 2 &&
           !isLL128Enabled(comm->minCompCap, comm->maxCompCap, comm->graphs[algo].typeInter,
-                          comm->graphs[algo].typeIntra, comm->nRanks, f, algo, comm->minDriverVersion)) {
+                          comm->graphs[algo].typeIntra, comm->nRanks, f, algo, comm->minDriverVersion) &&
+          !(algo == NCCL_ALGO_RING && ncclVramshareLl128Pcie(comm))) {
         comm->tuningContext.enabled[i][f] = 0;
       }
       //  Check the user env vars only for functions that have a forced configuration and not already disabled.
