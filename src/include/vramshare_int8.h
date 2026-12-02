@@ -18,6 +18,7 @@ struct vsInt8Args {
   int me, n;
   size_t cap;
   long long ownb[VSI8_MAXRANKS + 1];
+  int pull;   // NCCL_VRAMSHARE_INT8_READ: 1 reads across the link instead of writing (the same on every rank)
   int inl;    // NCCL_VRAMSHARE_INT8_INLINE: 1 keeps each unit's scales right after its data (the same on every rank)
   int order;  // NCCL_VRAMSHARE_INT8_ORDER: 0 units dealt to warps across the grid; 1 each block one contiguous stretch
   int skip;  // NCCL_VRAMSHARE_INT8_SKIP (diagnostic: wrong results): 1 skips the push's work, 2 the reduce's, 4 the

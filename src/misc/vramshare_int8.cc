@@ -38,7 +38,7 @@ struct vsI8Exchange {
   void* ptr;
   size_t size;
   uint64_t hostHash, pidHash;
-  long on, minBytes, cap, kind, bits, rot, inl;
+  long on, minBytes, cap, kind, bits, rot, inl, pull;
   int fd;  // kind 2: this rank's dma-buf, a number in the other rank's process
 };
 
@@ -80,9 +80,11 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   mine->cap = vsI8Setting("NCCL_VRAMSHARE_INT8_MAX", 16 << 20) / 1024 * 1024;
   if (mine->cap < 1024) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_MAX below 1024";
   mine->bits = vsI8Setting("NCCL_VRAMSHARE_INT8_BITS", 8);
-  if (mine->bits != 8 && mine->bits != 6 && mine->bits != 4) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_BITS must be 8, 6 or 4";
+  if (mine->bits != 8 && mine->bits != 6 && mine->bits != 4)
+    mine->on = 0, why = "NCCL_VRAMSHARE_INT8_BITS must be 8, 6 or 4";
   mine->rot = vsI8Setting("NCCL_VRAMSHARE_INT8_ROTATE", 0) != 0;
   mine->inl = vsI8Setting("NCCL_VRAMSHARE_INT8_INLINE", 0) != 0;
+  mine->pull = vsI8Setting("NCCL_VRAMSHARE_INT8_READ", 0) != 0 && kind == 1;  // the direct lane only writes
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
   if (mine->on && kind == 2) {
@@ -107,7 +109,8 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
     if (!ex[r].on) why = "off on another rank";
     else if (ex[r].kind != mine->kind) why = "the ranks see the pairs differently (CUDA P2P on one, VRAMShare on another)";
     else if (ex[r].minBytes != mine->minBytes || ex[r].cap != mine->cap || ex[r].bits != mine->bits ||
-             ex[r].rot != mine->rot || ex[r].inl != mine->inl)
+             ex[r].rot != mine->rot || ex[r].inl != mine->inl ||
+             ex[r].pull != mine->pull)
       why = "the ranks' NCCL_VRAMSHARE_INT8_* differ";
   }
   void* vkPeer = nullptr;
@@ -138,6 +141,7 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->args.skip = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_SKIP", 0) & 7;
   s->args.order = vsI8Setting("NCCL_VRAMSHARE_INT8_ORDER", 0) != 0;
   s->args.inl = (int)mine->inl;
+  s->args.pull = (int)mine->pull;
   if (s->args.skip)
     WARN("VRAMShare fork: NCCL_VRAMSHARE_INT8_SKIP=%d: a diagnostic, the compressed all-reduce's results are wrong",
          s->args.skip);
@@ -182,10 +186,11 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   comm->vramshareInt8 = s;
   free(ex);
   if (me == 0)
-    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: compressed all-reduce over %s (%d-bit values + a scale per 32%s) for "
-         "Sum of f32/bf16/f16 from %zu bytes, up to %zu values, %d blocks (lossy; NCCL_VRAMSHARE_INT8=0: off)",
-         kind == 2 ? "VRAMShare's direct lane" : "CUDA P2P", s->bits, s->rot ? ", rotated" : "", s->minBytes, s->args.cap,
-         s->nBlocks);
+    INFO(NCCL_INIT | NCCL_TUNING,
+         "VRAMShare fork: compressed all-reduce over %s (%d-bit values + a scale per 32%s%s) for Sum of f32/bf16/f16 "
+         "from %zu bytes, up to %zu values, %d blocks (lossy; NCCL_VRAMSHARE_INT8=0: off)",
+         kind == 2 ? "VRAMShare's direct lane" : "CUDA P2P", s->bits, s->rot ? ", rotated" : "",
+         s->args.pull ? ", read across the link" : "", s->minBytes, s->args.cap, s->nBlocks);
   return ncclSuccess;
 }
 

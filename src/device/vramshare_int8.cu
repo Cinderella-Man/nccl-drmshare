@@ -13,7 +13,10 @@
  * NCCL_VRAMSHARE_INT8_ROTATE=1 rotates each 32-value block (signs + Walsh-Hadamard) before coding, so an outlier no
  * longer sets its block's scale (vsRotate); NCCL_VRAMSHARE_INT8_ORDER=1 gives each block one contiguous stretch to
  * write instead of dealing units to warps across the grid; NCCL_VRAMSHARE_INT8_INLINE=1 stores each unit's scales right
- * after its data (vsRec). Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
+ * after its data (vsRec); NCCL_VRAMSHARE_INT8_READ=1 (CUDA P2P only) pulls instead of pushing: each rank codes into
+ * its own memory, owners read the others' parts across the link and keep their sums, every rank reads the sums it
+ * does not own (pairs whose reads beat their writes, as two cards on an AMD CPU's lanes). The same flags order it: a
+ * rank overwrites its outbox or its sums in call k + 1 only after every rank's call k has read them. Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
  * by the gather's last block, so CUDA graphs replay correctly. The blocks of one kernel wait only for other ranks;
  * the grid is at most one block per SM, so all blocks are resident and every phase-1 block finishes.
  *
@@ -370,8 +373,9 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     uint4 q0, q1;
     __half sc;
     vsEncB<BITS>(v, q0, q1, sc);
-    vsPutB<BITS>(vsStgU<UB>(a, o, me, u), lane, q0, q1);
-    vsSStgU<UB>(a, o, me, u)[lane] = sc;
+    const int d = a.pull ? me : o;  // pull: into this rank's own outbox (its slot in its own buffer)
+    vsPutB<BITS>(vsStgU<UB>(a, d, me, u), lane, q0, q1);
+    vsSStgU<UB>(a, d, me, u)[lane] = sc;
   }
   vsLastBlock(ctl + VSI8_CNT + 0, [&]() {
     for (int o = 0; o < n; o++)
@@ -392,9 +396,10 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     for (int src = 0; src < n; src++) {
       if (src == me) continue;
       uint4 q0, q1;
-      vsGetB<BITS>(vsStgU<UB>(a, me, src, u), lane, q0, q1);
+      const int h = a.pull ? src : me;  // pull: read src's outbox across the link
+      vsGetB<BITS>(vsStgU<UB>(a, h, src, u), lane, q0, q1);
       float v[32];
-      vsDecB<BITS>(q0, q1, __ldcg(vsSStgU<UB>(a, me, src, u) + lane), v);
+      vsDecB<BITS>(q0, q1, __ldcg(vsSStgU<UB>(a, h, src, u) + lane), v);
 #pragma unroll
       for (int i = 0; i < 32; i++) s[i] += v[i];
     }
@@ -405,10 +410,15 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     vsDecOut<BITS, ROT>(q0, q1, sc, r);  // what the other ranks will decode
     vsStore16<T>(out + u * VSI8_UNIT + o0, r);
     vsStore16<T>(out + u * VSI8_UNIT + o1, r + 16);
-    for (int o = 0; o < n; o++) {
-      if (o == me) continue;
-      vsPutB<BITS>(vsSumU<UB>(a, o, u), lane, q0, q1);
-      vsSSumU<UB>(a, o, u)[lane] = sc;
+    if (a.pull) {  // the sum stays here; the others read it
+      vsPutB<BITS>(vsSumU<UB>(a, me, u), lane, q0, q1);
+      vsSSumU<UB>(a, me, u)[lane] = sc;
+    } else {
+      for (int o = 0; o < n; o++) {
+        if (o == me) continue;
+        vsPutB<BITS>(vsSumU<UB>(a, o, u), lane, q0, q1);
+        vsSSumU<UB>(a, o, u)[lane] = sc;
+      }
     }
   }
   vsLastBlock(ctl + VSI8_CNT + 1, [&]() {
@@ -424,9 +434,10 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   for (long long j = j0; j < j1; j += js) {
     const long long u = j < mb ? j : j + mn;
     uint4 q0, q1;
-    vsGetB<BITS>(vsSumU<UB>(a, me, u), lane, q0, q1);
+    const int h = a.pull ? vsOwner(a, u) : me;  // pull: read the owner's sum across the link
+    vsGetB<BITS>(vsSumU<UB>(a, h, u), lane, q0, q1);
     float v[32];
-    vsDecOut<BITS, ROT>(q0, q1, __ldcg(vsSSumU<UB>(a, me, u) + lane), v);
+    vsDecOut<BITS, ROT>(q0, q1, __ldcg(vsSSumU<UB>(a, h, u) + lane), v);
     vsStore16<T>(out + u * VSI8_UNIT + o0, v);
     vsStore16<T>(out + u * VSI8_UNIT + o1, v + 16);
   }
