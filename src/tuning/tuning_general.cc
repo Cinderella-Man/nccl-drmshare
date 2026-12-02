@@ -193,6 +193,11 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
       else break;
     }
   }
+  // VRAMShare fork: a two-rank Simple all-reduce in one message (cost_model.cc, ncclVramshareOneMsgBig) runs faster
+  // on fewer threads (128 against 512: 128-512 KiB 16-22 % faster on two RTX 3090s).
+  if (result->proto == NCCL_PROTO_SIMPLE && result->algo == NCCL_ALGO_RING && input->comm->vramshareOneMsgBigHost > 0 &&
+      input->nBytes <= (size_t)nc * input->comm->vramshareOneMsgBigHost)
+    nt = std::min(nt, ncclVramshareOneMsgThreads());
   if (result->proto == NCCL_PROTO_SIMPLE) {
     if (result->algo == NCCL_ALGO_RING) nt += WARP_SIZE; // Extra warp for sync
     // More threads or sync warps needed due to split thread model

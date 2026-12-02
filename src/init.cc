@@ -742,6 +742,7 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.abortFlag = comm->abortFlagDev;
   tmpCommAndChans.comm.isAllNvlink = comm->isAllNvlink;
   tmpCommAndChans.comm.vramshareOneMsg = comm->vramshareOneMsg;  // VRAMShare fork
+  tmpCommAndChans.comm.vramshareOneMsgBig = ncclVramshareOneMsgBig(comm);  // VRAMShare fork
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     tmpCommAndChans.comm.buffSizes[p] = comm->buffSizes[p];
   }

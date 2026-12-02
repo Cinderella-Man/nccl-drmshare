@@ -160,6 +160,11 @@ extern const char* topoPathTypeStr[];
 int ncclTopoVramshareP2pRead(struct ncclComm* comm, int rank1, int rank2);
 // VRAMShare fork: channels for a two-rank CUDA P2P communicator on PCIe (sm_86), 0 = NCCL's count; tuning/cost_model.cc
 int ncclVramshareP2pChannels(struct ncclComm* comm);
+// VRAMShare fork (experiment): bytes per channel up to which a two-rank Simple all-reduce runs in one message
+// (all_reduce.h); 0 = off. tuning/cost_model.cc
+int ncclVramshareOneMsgBig(struct ncclComm* comm);
+int ncclVramshareOneMsgThreads();
+double ncclVramshareOneMsgSimpleLat();
 
 // Init search. Needs to be done before calling ncclTopoCompute
 ncclResult_t ncclTopoSearchInit(struct ncclTopoSystem* system);

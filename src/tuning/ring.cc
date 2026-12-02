@@ -89,6 +89,10 @@ ncclResult_t ncclTuningRingModelInit(struct ncclComm* comm, int id, int* /*enabl
       comm->tuningContext.generalLatencies[c][algo][proto] +=
         (nSteps - nInterSteps) * intraLat + nInterSteps * interLat;
     }
+    // VRAMShare fork: a two-rank Simple all-reduce in one message (cost_model.cc, ncclVramshareOneMsgBig): one fixed
+    // cost from measurements in place of the ring's base and two steps (8.4 + 2 x 5.7 us on PCIe).
+    if (c == ncclFuncAllReduce && proto == NCCL_PROTO_SIMPLE && ncclVramshareOneMsgBig(comm) > 0)
+      comm->tuningContext.generalLatencies[c][algo][proto] = ncclVramshareOneMsgSimpleLat();
   }
   return ret;
 }

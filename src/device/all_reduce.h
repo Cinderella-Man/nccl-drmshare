@@ -314,6 +314,17 @@ template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
     using Proto = ProtoSimple<ALLREDUCE_CHUNKSTEPS / ALLREDUCE_SLICESTEPS, ALLREDUCE_SLICESTEPS>;
+    // VRAMShare fork (experiment, NCCL_VRAMSHARE_ONE_MSG_BIG): two ranks in one message (see the LL case below). Not for
+    // LL128: in one message it was 9-12 % slower than its ring at 128-512 KiB (two RTX 3090s, 2026-12-02).
+    if (ncclShmem.comm.nRanks == 2 && ncclShmem.comm.vramshareOneMsgBig > 0) {
+      ssize_t gridOffset, channelCount, chunkCount;
+      ncclCollCbdPart(work, ncclShmem.channelId, Proto::Id, sizeof(T), (ssize_t*)nullptr, &gridOffset, &channelCount,
+                      &chunkCount);
+      if (channelCount * (ssize_t)sizeof(T) <= (ssize_t)ncclShmem.comm.vramshareOneMsgBig) {
+        runRingTwoRanksOneMsg<T, RedOp, Proto>(tid, nthreads, work);
+        return;
+      }
+    }
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

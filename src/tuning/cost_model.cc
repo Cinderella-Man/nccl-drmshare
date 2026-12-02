@@ -189,6 +189,42 @@ int ncclVramshareP2pChannels(struct ncclComm* comm) {
   return n;
 }
 
+// VRAMShare fork (2026-12-02): the two-rank all-reduce in one message (all_reduce.h, runRingTwoRanksOneMsg) for
+// Simple too, not only LL: each rank pushes its part into the other's FIFO once and reduces what arrives, instead of
+// the ring's two dependent steps. On two RTX 3090s (Ryzen 9 5900X, X570) with 128 threads
+// instead of 512 it is 16-22 % faster than the LL128 ring at 128-512 KiB and 7 % at 1 MiB on the CPU-lane pair, and
+// 7-10 % at 64-512 KiB through the chipset; with 512 threads it gained only at 256-512 KiB, and LL128 in one message
+// was slower (left out). So where it applies, Simple's calls up to the limit run on fewer threads
+// (ncclTuningGetChannels) and Simple is priced for one message (ring.cc): at 16 us the tuner takes it from 64 KiB
+// through the chipset and from 128 KiB on the CPU lanes, LL below; at 12-14 it took Simple at 32 KiB through the
+// chipset (24 % slower than LL there), at 18 it gave 128-256 KiB back to LL128.
+// Only for two ranks where the LL128 test holds (CUDA P2P on PCIe, sm_86, VRAMShare's transport off) and without the
+// copy-engine P2P (NCCL_P2P_USE_CUDA_MEMCPY): those connections have no proxy, so the host's step count
+// (calcCollChunking) does not matter. NCCL_VRAMSHARE_ONE_MSG_BIG = bytes per channel (default 131072: with the 8
+// channels of two ranks, calls up to 1 MiB; 0 = off); NCCL_VRAMSHARE_ONE_MSG_NTHREADS (default 128);
+// NCCL_VRAMSHARE_ONE_MSG_SIMPLE_LAT (us, default 16) the price. Every rank must use the same values.
+int ncclVramshareOneMsgBig(struct ncclComm* comm) {
+  if (comm->vramshareOneMsgBigDecided) return comm->vramshareOneMsgBigHost;
+  comm->vramshareOneMsgBigDecided = 1;
+  comm->vramshareOneMsgBigHost = 0;
+  int n = (int)vramshareLl128Setting("NCCL_VRAMSHARE_ONE_MSG_BIG", 131072);
+  if (n <= 0 || comm->nRanks != 2) return 0;
+  if (vramshareLl128Setting("NCCL_P2P_USE_CUDA_MEMCPY", 0) != 0) return 0;
+  const char* why = vramshareP2pPcieWhyNot(comm);
+  if (why) {
+    INFO(NCCL_INIT, "VRAMShare fork: Simple in one message not used: %s", why);
+    return 0;
+  }
+  comm->vramshareOneMsgBigHost = n;
+  INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: two-rank Simple all-reduces in one message up to %d bytes per channel, "
+       "%d threads, priced at %.1f us (NCCL_VRAMSHARE_ONE_MSG_BIG=0: the ring)", n, ncclVramshareOneMsgThreads(),
+       ncclVramshareOneMsgSimpleLat());
+  return n;
+}
+
+int ncclVramshareOneMsgThreads() { return (int)vramshareLl128Setting("NCCL_VRAMSHARE_ONE_MSG_NTHREADS", 128); }
+double ncclVramshareOneMsgSimpleLat() { return vramshareLl128Setting("NCCL_VRAMSHARE_ONE_MSG_SIMPLE_LAT", 16.0); }
+
 double ncclVramshareLl128BaseLat() { return vramshareLl128Setting("NCCL_VRAMSHARE_LL128_BASE_LAT", 11.0); }
 
 static int isLL128Enabled(int minCompCap, int maxCompCap, int interType, int intraType, int nRanks, int func, int algo,
