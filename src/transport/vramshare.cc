@@ -38,6 +38,7 @@
 #include "bootstrap.h"
 #include "shm.h"
 #include "ipcsocket.h"
+#include "vramshare_oneshot.h"  // the one-shot all-reduce on the direct lane (end of this file)
 
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -2516,3 +2517,141 @@ struct ncclTransport vramshareTransport = {
   {vramshareRecvSetup, vramshareRecvConnect, vramshareRecvFree, NULL, NULL, vramshareRecvProxyConnect, vramshareRecvProxyFree,
    vramshareProxyProgress, NULL, NULL}};
 
+
+// ------------------------------------------------------------ the one-shot all-reduce on the direct lane
+// VRAMShare fork: the two-rank one-shot all-reduce (misc/vramshare_oneshot.cc) between two cards that VRAMShare's direct
+// transport carries (cards without CUDA P2P, such as a Tesla V100 and an RTX 3090 on NVIDIA's closed driver). Each
+// rank's buffer is Vulkan video memory, exportable as a dma-buf and mapped by its own CUDA; the other rank maps it
+// through VRAMShare's import, as direct mode maps NCCL's receive buffers (vramshareCudaImport), so the kernel's stores
+// and flags take the same path as NCCL's own in direct mode.
+
+extern ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph* graph,
+                                  struct ncclPeerInfo* info1, struct ncclPeerInfo* info2);
+
+// 1 when this rank and `peer` talk through VRAMShare's direct transport on this communicator: direct mode on (every
+// rank, this lane), CUDA P2P not possible between them (NCCL tries its P2P transport first), and VRAMShare's pair check
+// passed with CUDA's import both ways. The same checks the transports make, so both ranks get the same answer (and
+// the setup compares them anyway). Otherwise 0 and *why says why.
+int ncclVramshareDirectPair(struct ncclComm* comm, int peer, const char** why) {
+  *why = nullptr;
+  if (!ncclVramshareCommDirect(comm)) {
+    *why = "the communicator is not on VRAMShare's direct lane";
+    return 0;
+  }
+  struct ncclPeerInfo* me = comm->peerInfo + comm->rank;
+  struct ncclPeerInfo* pe = comm->peerInfo + peer;
+  int p2p = 0;
+  if (p2pCanConnect(&p2p, comm, NULL, me, pe) != ncclSuccess) {
+    (void)cudaGetLastError();
+    *why = "NCCL's P2P check failed";
+    return 0;
+  }
+  if (p2p) {
+    *why = "CUDA P2P carries this pair";
+    return 0;
+  }
+  int vs = 0;
+  if (vramshareCanConnect(&vs, comm, NULL, me, pe) != ncclSuccess || !vs) {
+    *why = "VRAMShare's pair check did not pass for this pair";
+    return 0;
+  }
+  return 1;
+}
+
+struct ncclVramshareOneShotVk {
+  VramshareGpu* gpu = nullptr;
+  VramshareMem mem;
+  cudaExternalMemory_t ext = nullptr;
+  void* mine = nullptr;     // this card's mapping of its own buffer
+  VramshareCudaImport imp;  // this card's mapping of the other rank's buffer
+};
+
+void ncclVramshareOneShotVkFree(struct ncclVramshareOneShotVk* vk) {
+  if (vk == nullptr) return;
+  vramshareCudaRelease(&vk->imp);
+  if (vk->mine) (void)cudaFree(vk->mine);
+  if (vk->ext) (void)cudaDestroyExternalMemory(vk->ext);
+  if (vk->gpu) freeMem(vk->gpu, vk->mem);
+  delete vk;
+}
+
+// This rank's buffer: `size` bytes of video memory, zeroed, mapped by this card's CUDA (*mine), and exported for rank
+// `peer` as a dma-buf (*fdForPeer: its number in the peer's process, which is this one when both ranks share it). On
+// failure *out stays null, *why says what failed, and nothing is left behind.
+void ncclVramshareOneShotVkAlloc(struct ncclComm* comm, int peer, size_t size, struct ncclVramshareOneShotVk** out,
+                                 void** mine, int* fdForPeer, std::string* why) {
+  *out = nullptr;
+  *mine = nullptr;
+  *fdForPeer = -1;
+  ncclVramshareOneShotVk* vk = new ncclVramshareOneShotVk;
+  vk->gpu = vramshareGpu(comm->cudaDev);
+  if (vk->gpu == nullptr) {
+    *why = "no Vulkan device for this GPU";
+    delete vk;
+    return;
+  }
+  VkResult vr = allocExportable(vk->gpu, size,
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                vk->mem);
+  if (vr != VK_SUCCESS) {
+    *why = "allocating " + std::to_string(size) + " bytes of video memory failed (VkResult " + std::to_string((int)vr) + ")";
+    vk->gpu = nullptr;  // nothing to free
+    ncclVramshareOneShotVkFree(vk);
+    return;
+  }
+  if (cudaMapVk(vk->gpu, vk->mem, &vk->ext, &vk->mine) != ncclSuccess) {
+    (void)cudaGetLastError();
+    *why = "CUDA could not map the buffer on its own card";
+    ncclVramshareOneShotVkFree(vk);
+    return;
+  }
+  // flags and call counters start at zero (Vulkan memory comes uncleared); done before the other rank sees it
+  cudaStream_t st = nullptr;
+  cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+  if (e == cudaSuccess) e = cudaMemsetAsync(vk->mine, 0, size, st);
+  if (e == cudaSuccess) e = cudaStreamSynchronize(st);
+  if (st) (void)cudaStreamDestroy(st);
+  if (e != cudaSuccess) {
+    (void)cudaGetLastError();
+    *why = std::string("clearing the buffer: ") + cudaGetErrorString(e);
+    ncclVramshareOneShotVkFree(vk);
+    return;
+  }
+  int fd = -1;
+  if (exportFd(vk->gpu, vk->mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &fd) != VK_SUCCESS || fd < 0) {
+    *why = "exporting the buffer as a dma-buf failed";
+    ncclVramshareOneShotVkFree(vk);
+    return;
+  }
+  if (!vramshareSameProcess(comm->peerInfo + comm->rank, comm->peerInfo + peer)) {
+    fd = vramshareSendFd(comm, peer, fd);  // into the other process (closes this one's)
+    if (fd < 0) {
+      *why = "handing the buffer to the other rank's process failed (the proxy's Unix socket)";
+      ncclVramshareOneShotVkFree(vk);
+      return;
+    }
+  }
+  *out = vk;
+  *mine = vk->mine;
+  *fdForPeer = fd;
+}
+
+// Maps the other rank's buffer (`fd`: its dma-buf, a number in this process; closed here in any case) for this card's
+// CUDA. Returns the pointer, or null with *why.
+void* ncclVramshareOneShotVkImport(struct ncclComm* comm, struct ncclVramshareOneShotVk* vk, int fd, size_t size,
+                                   std::string* why) {
+  if (fd < 0) {
+    *why = "the other rank's buffer did not arrive";
+    return nullptr;
+  }
+  void* p = nullptr;
+  if (vk == nullptr) {
+    *why = "this rank has no buffer";
+  } else if (vramshareCudaImport(comm->cudaDev, fd, size, &vk->imp, why) == ncclSuccess) {
+    p = vk->imp.ptr;
+  } else {
+    *why = "mapping the other rank's buffer: " + *why;
+  }
+  close(fd);
+  return p;
+}
