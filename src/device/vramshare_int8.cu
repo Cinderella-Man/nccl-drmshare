@@ -37,6 +37,7 @@
 // Control words (32-bit) at the start of every buffer.
 #define VSI8_CTR 0        // calls done
 #define VSI8_CNT 1        // 1..3: last-block counters of the three phases
+#define VSI8_RB 4         // read back by the other ranks (never written)
 #define VSI8_RS 64        // 64 + src: "src's part of my stretch is here"
 #define VSI8_AG 128       // 128 + owner: "owner's sums are here"
 
@@ -143,10 +144,22 @@ __device__ __forceinline__ void vsDecode(const int8_t* q, const __half* sc, floa
 // the block's writes) before its atomic (a release); the last block's thread 0 fences again after its atomic (an
 // acquire) before f raises a flag. (The first version fenced in every thread before the barrier and not after it: a
 // receiving rank then sometimes read its staging before the data had landed, 2026-12-02.)
-template <typename F> __device__ __forceinline__ void vsLastBlock(unsigned* counter, F f) {
+// After pushes into other ranks (readBack), thread 0 first reads 4 bytes back from each: a PCIe read does not pass
+// earlier writes, so once it returns the block's stores have landed there. Fences alone let them arrive after the flag
+// on a link through an AMD chipset (release .3's one-shot in its soak, 2026-12-03; VRAMShare's transport, 2026-11-27).
+template <typename F>
+__device__ __forceinline__ void vsLastBlock(unsigned* counter, const vsInt8Args& a, bool readBack, F f) {
+  __shared__ volatile unsigned sReadBack;
   __syncthreads();
   if (threadIdx.x == 0) {
     __threadfence_system();
+    if (readBack) {
+      unsigned v = 0;
+      for (int o = 0; o < a.n; o++)
+        if (o != a.me) v += *reinterpret_cast<const volatile unsigned*>(vsCtl(a.buf[o]) + VSI8_RB);
+      sReadBack = v;  // the store waits for the reads' data
+      __threadfence_system();
+    }
     if (atomicAdd(counter, 1u) == gridDim.x - 1) {
       __threadfence_system();
       *counter = 0;
@@ -377,7 +390,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     vsPutB<BITS>(vsStgU<UB>(a, d, me, u), lane, q0, q1);
     vsSStgU<UB>(a, d, me, u)[lane] = sc;
   }
-  vsLastBlock(ctl + VSI8_CNT + 0, [&]() {
+  vsLastBlock(ctl + VSI8_CNT + 0, a, !a.pull, [&]() {
     for (int o = 0; o < n; o++)
       if (o != me) vsStRelease(vsCtl(a.buf[o]) + VSI8_RS + me, e);
   });
@@ -421,7 +434,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
       }
     }
   }
-  vsLastBlock(ctl + VSI8_CNT + 1, [&]() {
+  vsLastBlock(ctl + VSI8_CNT + 1, a, !a.pull, [&]() {
     for (int o = 0; o < n; o++)
       if (o != me) vsStRelease(vsCtl(a.buf[o]) + VSI8_AG + me, e);
   });
@@ -441,7 +454,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     vsStore16<T>(out + u * VSI8_UNIT + o0, v);
     vsStore16<T>(out + u * VSI8_UNIT + o1, v + 16);
   }
-  vsLastBlock(ctl + VSI8_CNT + 2, [&]() { *reinterpret_cast<volatile unsigned*>(ctl + VSI8_CTR) = e; });
+  vsLastBlock(ctl + VSI8_CNT + 2, a, false, [&]() { *reinterpret_cast<volatile unsigned*>(ctl + VSI8_CTR) = e; });
 }
 
 // ty: 0 f32, 1 bf16, 2 f16; bits 8, 6 or 4; rot 0 or 1. count % VSI8_UNIT == 0.
