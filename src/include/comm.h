@@ -871,6 +871,9 @@ struct ncclComm {
   // kernel sends its input in one message and reduces what arrives (one cross-GPU latency instead of two); three
   // ranks, NCCL_VRAMSHARE_ONE_MSG3: the same in two messages instead of four; 0: off.
   int vramshareOneMsg;
+  // VRAMShare fork: LL128 over CUDA P2P on PCIe (ncclVramshareLl128Pcie in tuning/cost_model.cc): 0 not decided yet,
+  // 1 not used, 2 allowed and priced from measurements.
+  int vramshareLl128Pcie;
   // VRAMShare fork: the tuning results of recent calls (ncclGetAlgoInfo in enqueue.cc), keyed by every input the
   // tuning reads, so a call like the previous one skips the cost model (NCCL_VRAMSHARE_TUNING_CACHE).
   struct vramshareTuneEntry {

@@ -44,6 +44,9 @@ ncclResult_t ncclTuningRingModelInit(struct ncclComm* comm, int id, int* /*enabl
 
     comm->tuningContext.generalLatencies[c][algo][proto] =
       comm->tuningContext.tuningConstants.baseLatencies[algo][proto];
+    // VRAMShare fork: LL128 over CUDA P2P on PCIe, priced from measurements (cost_model.cc, ncclVramshareLl128Pcie)
+    if (proto == NCCL_PROTO_LL128 && ncclVramshareLl128Pcie(comm))
+      comm->tuningContext.generalLatencies[c][algo][proto] = ncclVramshareLl128BaseLat();
     comm->tuningContext.generalBandwidths[c][algo][proto] = busBw * comm->nRanks / nSteps;
 
     int intraHw, interHw;

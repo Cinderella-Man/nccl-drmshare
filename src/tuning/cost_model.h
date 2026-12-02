@@ -38,6 +38,10 @@ struct ncclTuningModelEntry_t {
 extern float treeCorrectionFactor[NCCL_NUM_PROTOCOLS][24];
 
 ncclResult_t ncclTuningCostModelPreInit(struct ncclComm* comm);
+
+// VRAMShare fork: LL128 over CUDA P2P on PCIe (sm_86), see cost_model.cc
+int ncclVramshareLl128Pcie(struct ncclComm* comm);
+double ncclVramshareLl128BaseLat();
 ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm);
 ncclResult_t ncclTuningCostModelFinalize(struct ncclComm* comm);
 ncclResult_t ncclTuningCostModelSimModel(int id, struct ncclTuningInput_t* const input,
