@@ -182,6 +182,10 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
     }
   }
 
+  // VRAMShare fork: where the fork set up more channels for two ranks over CUDA P2P on PCIe, LL128 stays on NCCL's own
+  // count (graph/connect.cc): over 8 channels it was 2-6 % slower at 64-512 KiB than over 2.
+  if (result->proto == NCCL_PROTO_LL128 && input->comm->vramshareLl128Channels > 0)
+    nc = std::min(nc, input->comm->vramshareLl128Channels);
   if (result->algo != NCCL_ALGO_NVLS && result->algo != NCCL_ALGO_NVLS_TREE &&
       result->algo != NCCL_ALGO_COLLNET_DIRECT) {
     while (input->nBytes < nc * nt * threadThreshold) {

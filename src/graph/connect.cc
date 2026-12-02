@@ -534,8 +534,14 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
     nChannels = comm->nChannels = std::min(std::min(ncclMaxNchannels(), nChannels), comm->config.maxCTAs);
     symkNRingChannels = std::min(symkNRingChannels, nChannels);
     symkNTreeChannels = std::min(symkNTreeChannels, nChannels);
+    // VRAMShare fork: more channels for two ranks over CUDA P2P on PCIe (0 = NCCL's count), within the maximum.
+    int vramshareChannels = std::min(std::min(ncclVramshareP2pChannels(comm), ncclMaxNchannels()), comm->config.maxCTAs);
+    // LL128 keeps NCCL's own count: spread over 8 it lost 2-6 % at 64-512 KiB on the same machine.
+    if (vramshareChannels > nChannels && vramshareChannels > std::max(ncclMinNchannels(), comm->config.minCTAs))
+      comm->vramshareLl128Channels = nChannels;
     nChannels = comm->nChannels =
-      copyChannels(comm, nChannels, std::max(ncclMinNchannels(), comm->config.minCTAs), ringPrev, ringNext);
+      copyChannels(comm, nChannels, std::max(std::max(ncclMinNchannels(), comm->config.minCTAs), vramshareChannels),
+                   ringPrev, ringNext);
   }
 
   comm->collChannels = comm->nChannels;
