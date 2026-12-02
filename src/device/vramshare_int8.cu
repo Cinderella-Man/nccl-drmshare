@@ -9,7 +9,9 @@
  *           f32, compressed once; the decoded sum is written here and the compressed one into every other rank's sum
  *           area; the last block raises a second flag at every other rank
  *   gather  after every owner's second flag: their stretches decoded into the output
- * Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
+ * Options: NCCL_VRAMSHARE_INT8_BITS 6 or 4 packs fewer bits per value (same blocks and scales);
+ * NCCL_VRAMSHARE_INT8_ROTATE=1 rotates each 32-value block (signs + Walsh-Hadamard) before coding, so an outlier no
+ * longer sets its block's scale (vsRotate). Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced
  * by the gather's last block, so CUDA graphs replay correctly. The blocks of one kernel wait only for other ranks;
  * the grid is at most one block per SM, so all blocks are resident and every phase-1 block finishes.
  *
@@ -204,13 +206,6 @@ __device__ __forceinline__ void vsEnc32(const float v[32], uint4& q0, uint4& q1,
   q0 = *reinterpret_cast<const uint4*>(q);
   q1 = *reinterpret_cast<const uint4*>(q + 16);
 }
-__device__ __forceinline__ void vsDec32(uint4 q0, uint4 q1, __half sch, float v[32]) {
-  const float s = __half2float(sch);
-  const signed char* a = reinterpret_cast<const signed char*>(&q0);
-  const signed char* b = reinterpret_cast<const signed char*>(&q1);
-#pragma unroll
-  for (int i = 0; i < 16; i++) { v[i] = a[i] * s; v[16 + i] = b[i] * s; }
-}
 
 // Fewer bits (NCCL_VRAMSHARE_INT8_BITS = 6 or 4): the same 32-value blocks, symmetric (-31..31 or -7..7, one fp16
 // scale absmax / 31 or / 7), packed: 6 bits in 24 bytes per lane (16 at 16 l, 8 at 512 + 8 l), 4 bits in 16 (at 16 l).
@@ -236,22 +231,68 @@ template <int BITS> __device__ __forceinline__ void vsEncB(const float v[32], ui
   q1 = make_uint4((unsigned)w[2], (unsigned)(w[2] >> 32), 0u, 0u);
   }
 }
-template <int BITS> __device__ __forceinline__ void vsDecB(uint4 q0, uint4 q1, __half sch, float v[32]) {
+// A lane's 32 values as the integers they were coded to (exact in f32).
+template <int BITS> __device__ __forceinline__ void vsDecQ(uint4 q0, uint4 q1, float v[32]) {
   if constexpr (BITS == 8) {
-    vsDec32(q0, q1, sch, v);
-  } else {
-  const float s = __half2float(sch);
-  const unsigned long long w[3] = {(unsigned long long)q0.x | ((unsigned long long)q0.y << 32),
-                                   (unsigned long long)q0.z | ((unsigned long long)q0.w << 32),
-                                   (unsigned long long)q1.x | ((unsigned long long)q1.y << 32)};
+    const signed char* a = reinterpret_cast<const signed char*>(&q0);
+    const signed char* b = reinterpret_cast<const signed char*>(&q1);
 #pragma unroll
-  for (int i = 0; i < 32; i++) {
-    const int pos = BITS * i, lo = pos >> 6, off = pos & 63;
-    unsigned long long x = w[lo] >> off;
-    if (off > 64 - BITS) x |= w[lo + 1] << (64 - off);
-    const int q = ((int)(x & ((1 << BITS) - 1)) ^ (1 << (BITS - 1))) - (1 << (BITS - 1));  // sign-extend
-    v[i] = q * s;
+    for (int i = 0; i < 16; i++) { v[i] = a[i]; v[16 + i] = b[i]; }
+  } else {
+    const unsigned long long w[3] = {(unsigned long long)q0.x | ((unsigned long long)q0.y << 32),
+                                     (unsigned long long)q0.z | ((unsigned long long)q0.w << 32),
+                                     (unsigned long long)q1.x | ((unsigned long long)q1.y << 32)};
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+      const int pos = BITS * i, lo = pos >> 6, off = pos & 63;
+      unsigned long long x = w[lo] >> off;
+      if (off > 64 - BITS) x |= w[lo + 1] << (64 - off);
+      v[i] = (float)(((int)(x & ((1 << BITS) - 1)) ^ (1 << (BITS - 1))) - (1 << (BITS - 1)));  // sign-extend
+    }
   }
+}
+template <int BITS> __device__ __forceinline__ void vsDecB(uint4 q0, uint4 q1, __half sch, float v[32]) {
+  vsDecQ<BITS>(q0, q1, v);
+  const float s = __half2float(sch);
+#pragma unroll
+  for (int i = 0; i < 32; i++) v[i] *= s;
+}
+// The rotation (NCCL_VRAMSHARE_INT8_ROTATE=1): a lane's 32 values get fixed signs, then the 32-point Walsh-Hadamard
+// transform, scaled to be orthonormal (R = H D / sqrt(32)). A sum commutes with it, so the owner adds rotated values
+// and the result is rotated back once (D H / sqrt(32)). It spreads an outlier over its block: the block's scale no
+// longer follows the outlier, and the other 31 values keep their precision. The signs keep a smooth block from
+// collapsing into one coefficient.
+#define VSI8_SIGNS 0x6a09e667u
+__device__ __forceinline__ void vsWht32(float v[32]) {
+#pragma unroll
+  for (int h = 1; h < 32; h <<= 1)
+#pragma unroll
+    for (int i = 0; i < 32; i++)
+      if ((i & h) == 0) {
+        const float x = v[i], y = v[i + h];
+        v[i] = x + y;
+        v[i + h] = x - y;
+      }
+}
+__device__ __forceinline__ void vsRotate(float v[32]) {
+#pragma unroll
+  for (int i = 0; i < 32; i++)
+    if ((VSI8_SIGNS >> i) & 1) v[i] = -v[i];
+  vsWht32(v);
+#pragma unroll
+  for (int i = 0; i < 32; i++) v[i] *= 0.17677669529663687f;
+}
+// Decoded and rotated back. The transform runs on the integers (exact: |sum| <= 32 * 127), then one multiply per
+// value: the owner's own copy and every other rank's come out bit-identical.
+template <int BITS, bool ROT> __device__ __forceinline__ void vsDecOut(uint4 q0, uint4 q1, __half sch, float v[32]) {
+  if constexpr (!ROT) {
+    vsDecB<BITS>(q0, q1, sch, v);
+  } else {
+    vsDecQ<BITS>(q0, q1, v);
+    vsWht32(v);
+    const float c = __half2float(sch) * 0.17677669529663687f;
+#pragma unroll
+    for (int i = 0; i < 32; i++) v[i] *= ((VSI8_SIGNS >> i) & 1) ? -c : c;
   }
 }
 // A unit's bytes and this lane's places in it.
@@ -273,7 +314,7 @@ template <int BITS> __device__ __forceinline__ void vsGetB(const int8_t* unit, i
   else q1 = make_uint4(0u, 0u, 0u, 0u);
 }
 
-template <typename T, int BITS>
+template <typename T, int BITS, bool ROT>
 __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, long long nu, vsInt8Args a) {
   constexpr int UB = VSI8_UNIT * BITS / 8;  // bytes per unit
   unsigned* ctl = vsCtl(a.buf[a.me]);
@@ -289,6 +330,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     float v[32];
     vsLoad16<T>(in + u * VSI8_UNIT + o0, v);
     vsLoad16<T>(in + u * VSI8_UNIT + o1, v + 16);
+    if constexpr (ROT) vsRotate(v);
     uint4 q0, q1;
     __half sc;
     vsEncB<BITS>(v, q0, q1, sc);
@@ -308,6 +350,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     float s[32];
     vsLoad16<T>(in + u * VSI8_UNIT + o0, s);
     vsLoad16<T>(in + u * VSI8_UNIT + o1, s + 16);
+    if constexpr (ROT) vsRotate(s);
     for (int src = 0; src < n; src++) {
       if (src == me) continue;
       uint4 q0, q1;
@@ -321,7 +364,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     __half sc;
     vsEncB<BITS>(s, q0, q1, sc);
     float r[32];
-    vsDecB<BITS>(q0, q1, sc, r);  // what the other ranks will decode
+    vsDecOut<BITS, ROT>(q0, q1, sc, r);  // what the other ranks will decode
     vsStore16<T>(out + u * VSI8_UNIT + o0, r);
     vsStore16<T>(out + u * VSI8_UNIT + o1, r + 16);
     for (int o = 0; o < n; o++) {
@@ -344,22 +387,26 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     uint4 q0, q1;
     vsGetB<BITS>(vsSum(a, me) + u * UB, lane, q0, q1);
     float v[32];
-    vsDecB<BITS>(q0, q1, __ldcg(vsSSum(a, me) + u * 32 + lane), v);
+    vsDecOut<BITS, ROT>(q0, q1, __ldcg(vsSSum(a, me) + u * 32 + lane), v);
     vsStore16<T>(out + u * VSI8_UNIT + o0, v);
     vsStore16<T>(out + u * VSI8_UNIT + o1, v + 16);
   }
   vsLastBlock(ctl + VSI8_CNT + 2, [&]() { *reinterpret_cast<volatile unsigned*>(ctl + VSI8_CTR) = e; });
 }
 
-// ty: 0 f32, 1 bf16, 2 f16; bits 8, 6 or 4. count % VSI8_UNIT == 0.
-cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, int bits, const vsInt8Args* a,
-                                    int nBlocks, cudaStream_t stream) {
-  static const void* const fns[3][3] = {
-    {(const void*)&vsInt8AllReduce<float, 8>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 8>, (const void*)&vsInt8AllReduce<__half, 8>},
-    {(const void*)&vsInt8AllReduce<float, 6>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 6>, (const void*)&vsInt8AllReduce<__half, 6>},
-    {(const void*)&vsInt8AllReduce<float, 4>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 4>, (const void*)&vsInt8AllReduce<__half, 4>}};
+// ty: 0 f32, 1 bf16, 2 f16; bits 8, 6 or 4; rot 0 or 1. count % VSI8_UNIT == 0.
+#define VSI8_FNS(R)                                                                                                   \
+  {{(const void*)&vsInt8AllReduce<float, 8, R>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 8, R>,                   \
+    (const void*)&vsInt8AllReduce<__half, 8, R>},                                                                     \
+   {(const void*)&vsInt8AllReduce<float, 6, R>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 6, R>,                   \
+    (const void*)&vsInt8AllReduce<__half, 6, R>},                                                                     \
+   {(const void*)&vsInt8AllReduce<float, 4, R>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 4, R>,                   \
+    (const void*)&vsInt8AllReduce<__half, 4, R>}}
+cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, int bits, int rot,
+                                    const vsInt8Args* a, int nBlocks, cudaStream_t stream) {
+  static const void* const fns[2][3][3] = {VSI8_FNS(false), VSI8_FNS(true)};
   const int b = bits == 6 ? 1 : bits == 4 ? 2 : 0;
   long long nu = (long long)(count / VSI8_UNIT);
   void* args[] = {(void*)&in, (void*)&out, (void*)&nu, (void*)a};
-  return cudaLaunchKernel(fns[b][ty], dim3(nBlocks), dim3(VSI8_NT), args, 0, stream);
+  return cudaLaunchKernel(fns[rot ? 1 : 0][b][ty], dim3(nBlocks), dim3(VSI8_NT), args, 0, stream);
 }
