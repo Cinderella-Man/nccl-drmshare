@@ -113,14 +113,18 @@ __device__ __forceinline__ void vsDecode(const int8_t* q, const __half* sc, floa
   v[0] = c.x * s; v[1] = c.y * s; v[2] = c.z * s; v[3] = c.w * s;
 }
 
-// The last block to get here (after a system fence by every thread) runs f with thread 0.
+// The last block to get here runs f with thread 0. Ordering as NCCL's own P2P protocol does it, extended across
+// blocks: every thread's writes, then the block barrier, then thread 0 fences at system scope (cumulative: it covers
+// the block's writes) before its atomic (a release); the last block's thread 0 fences again after its atomic (an
+// acquire) before f raises a flag. (The first version fenced in every thread before the barrier and not after it: a
+// receiving rank then sometimes read its staging before the data had landed, 2026-12-02.)
 template <typename F> __device__ __forceinline__ void vsLastBlock(unsigned* counter, F f) {
-  __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
+    __threadfence_system();
     if (atomicAdd(counter, 1u) == gridDim.x - 1) {
-      *counter = 0;
       __threadfence_system();
+      *counter = 0;
       f();
     }
   }
