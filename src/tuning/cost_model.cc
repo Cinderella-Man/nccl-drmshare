@@ -227,6 +227,9 @@ int ncclVramshareOneMsgBig(struct ncclComm* comm) {
 // NCCL_NTHREADS=256 and NCCL_LL128_NTHREADS=320 instead of 512 and 640: LL 3-5 % faster at 16-64 KiB on two and three
 // ranks, LL128 5-13 % faster at 64-512 KiB, Simple 2-3.5 % at 1 MiB and 1.5-2 % more bandwidth at 2 MiB, no size
 // slower. A user's NCCL_NTHREADS or NCCL_LL128_NTHREADS wins; NCCL_VRAMSHARE_P2P_THREADS=0 keeps NVIDIA's counts.
+// VRAMShare fork: 1 when the CUDA P2P test above holds (misc/vramshare_oneshot.cc uses it too).
+int ncclVramshareP2pPcieOk(struct ncclComm* comm) { return vramshareP2pPcieWhyNot(comm) == nullptr; }
+
 int ncclVramshareP2pThreads(struct ncclComm* comm) {
   if (vramshareLl128Setting("NCCL_VRAMSHARE_P2P_THREADS", 1) == 0) return 0;
   const char* why = vramshareP2pPcieWhyNot(comm);

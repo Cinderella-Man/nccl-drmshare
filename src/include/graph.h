@@ -166,6 +166,8 @@ int ncclVramshareOneMsgBig(struct ncclComm* comm);
 int ncclVramshareOneMsgThreads();
 // VRAMShare fork: 1 when the ring's thread counts are lowered for CUDA P2P on PCIe (sm_86); tuning/cost_model.cc
 int ncclVramshareP2pThreads(struct ncclComm* comm);
+// VRAMShare fork: 1 when every GPU is sm_86, on one node, over CUDA P2P on PCIe, VRAMShare's transport off
+int ncclVramshareP2pPcieOk(struct ncclComm* comm);
 double ncclVramshareOneMsgSimpleLat();
 
 // Init search. Needs to be done before calling ncclTopoCompute

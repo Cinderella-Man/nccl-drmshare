@@ -126,7 +126,7 @@ $(OBJDIR)/gensrc/general/rules.mk: $(OBJDIR)/gensrc/general ;
 -include $(OBJDIR)/gensrc/general/rules.mk
 # "gensrc/general/rules.mk" populates $(LIB_OBJS_GENK_GEN)
 
-SRCS = common.cu onerank.cu
+SRCS = common.cu onerank.cu vramshare_oneshot.cu  # VRAMShare fork: the two-rank one-shot all-reduce
 
 # GIN symbol flow (how ncclGin_BackendMask<...> reaches the test):
 #   - common.cu uses ncclGin and is built with the default rule below (no -G).

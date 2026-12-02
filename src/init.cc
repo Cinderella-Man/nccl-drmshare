@@ -23,6 +23,7 @@
 #include "diagnostics.h"
 #include "enqueue.h"
 #include "graph.h"
+#include "vramshare_oneshot.h"  // VRAMShare fork
 #include "graph/topo.h"
 #include "argcheck.h"
 #include "ras.h"
@@ -2151,6 +2152,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   // Call devCommSetup before the last barrier, making sure we don't have a thread running in front and starting to
   // launch NCCL kernels before all cuda mem allocation is complete. That could cause a deadlock.
   NCCLCHECKGOTO(devCommSetup(comm), ret, fail);
+  // VRAMShare fork: the two-rank one-shot all-reduce's buffers (misc/vramshare_oneshot.cc; exchanges with the other rank)
+  NCCLCHECKGOTO(ncclVramshareOneShotSetup(comm), ret, fail);
 
   // After devCommSetup so the host-pinned workStarted/workCompleted buffers exist.
   NCCLCHECKGOTO(ncclProfilerThreadCreate(comm, parent), ret, fail);

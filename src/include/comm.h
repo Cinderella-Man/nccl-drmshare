@@ -880,6 +880,7 @@ struct ncclComm {
   int vramshareLl128Channels;  // VRAMShare fork: LL128's channel cap when the fork set up more channels (0 = none)
   int vramshareOneMsgBigHost;  // VRAMShare fork: ncclVramshareOneMsgBig's answer (0 off, else bytes per channel)
   int vramshareOneMsgBigDecided;  // VRAMShare fork: 1 once that answer is known
+  struct ncclVramshareOneShot* vramshareOneShot;  // VRAMShare fork: the two-rank one-shot all-reduce, or null (misc/vramshare_oneshot.cc)
   // VRAMShare fork: the tuning results of recent calls (ncclGetAlgoInfo in enqueue.cc), keyed by every input the
   // tuning reads, so a call like the previous one skips the cost model (NCCL_VRAMSHARE_TUNING_CACHE).
   struct vramshareTuneEntry {
