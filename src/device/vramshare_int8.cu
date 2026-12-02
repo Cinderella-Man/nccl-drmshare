@@ -13,7 +13,7 @@
  * NCCL_VRAMSHARE_INT8_ROTATE=1 rotates each 32-value block (signs + Walsh-Hadamard) before coding, so an outlier no
  * longer sets its block's scale (vsRotate); NCCL_VRAMSHARE_INT8_ORDER=1 gives each block one contiguous stretch to
  * write instead of dealing units to warps across the grid; NCCL_VRAMSHARE_INT8_INLINE=1 stores each unit's scales right
- * after its data (vsRec); NCCL_VRAMSHARE_INT8_READ=1 (CUDA P2P only) pulls instead of pushing: each rank codes into
+ * after its data (vsRec); NCCL_VRAMSHARE_INT8_READ=1 (CUDA P2P; 2: also the direct lane) pulls instead of pushing: each rank codes into
  * its own memory, owners read the others' parts across the link and keep their sums, every rank reads the sums it
  * does not own (pairs whose reads beat their writes, as two cards on an AMD CPU's lanes). The same flags order it: a
  * rank overwrites its outbox or its sums in call k + 1 only after every rank's call k has read them. Every rank ends with the same decoded sums. Flags carry the call number, kept in each rank's buffer and advanced

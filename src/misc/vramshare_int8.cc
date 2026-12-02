@@ -84,7 +84,9 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
     mine->on = 0, why = "NCCL_VRAMSHARE_INT8_BITS must be 8, 6 or 4";
   mine->rot = vsI8Setting("NCCL_VRAMSHARE_INT8_ROTATE", 0) != 0;
   mine->inl = vsI8Setting("NCCL_VRAMSHARE_INT8_INLINE", 0) != 0;
-  mine->pull = vsI8Setting("NCCL_VRAMSHARE_INT8_READ", 0) != 0 && kind == 1;  // the direct lane only writes
+  // 1: reads over CUDA P2P; 2 also on VRAMShare's direct lane (experiment: whether its mapping reads well).
+  const long rd = vsI8Setting("NCCL_VRAMSHARE_INT8_READ", 0);
+  mine->pull = (rd == 1 && kind == 1) || rd == 2;
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
   if (mine->on && kind == 2) {
