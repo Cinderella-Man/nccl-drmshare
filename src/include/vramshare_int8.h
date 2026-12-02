@@ -20,8 +20,11 @@ struct vsInt8Args {
   long long ownb[VSI8_MAXRANKS + 1];
 };
 
+struct ncclVramshareOneShotVk;
 struct ncclVramshareInt8 {
   struct vsInt8Args args;      // every rank's buffer mapped here; ownership computed per call
+  int kind;                    // 1: CUDA P2P (NCCL's shareable buffers), 2: VRAMShare's direct lane (two ranks)
+  struct ncclVramshareOneShotVk* vk;  // kind 2: this rank's buffer and its mapping of the other's
   char* peerPtr[VSI8_MAXRANKS];  // mappings to free (nullptr for this rank)
   int samePid[VSI8_MAXRANKS];
   size_t minBytes;             // Sum all-reduces of f32 / bf16 / f16 from minBytes (and count <= cap) take this path

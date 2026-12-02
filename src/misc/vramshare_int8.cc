@@ -22,8 +22,11 @@
 #include "graph.h"
 #include "transport.h"
 #include "vramshare_int8.h"
+#include "vramshare_oneshot.h"  // the direct lane's buffers (kind 2)
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <string>
 
 static long vsI8Setting(const char* name, long def) {
   const char* e = getenv(name);
@@ -35,7 +38,8 @@ struct vsI8Exchange {
   void* ptr;
   size_t size;
   uint64_t hostHash, pidHash;
-  long on, minBytes, cap;
+  long on, minBytes, cap, kind;
+  int fd;  // kind 2: this rank's dma-buf, a number in the other rank's process
 };
 
 static size_t vsI8Size(int n, size_t cap) { return 4096 + (size_t)n * cap + (size_t)n * (cap / 32) * 2 + cap + (cap / 32) * 2; }
@@ -47,24 +51,41 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   // From here every rank takes part in the exchange, also with the path off here: the setting may differ between
   // processes, and a rank that skipped the exchange would leave the others waiting.
   const char* why = vsI8Setting("NCCL_VRAMSHARE_INT8", 0) == 0 ? "NCCL_VRAMSHARE_INT8 is not set to 1" : nullptr;
-  if (!why && ncclParamVramshareTransport()) why = "VRAMShare's transport is on";
   if (!why && vsI8Setting("NCCL_P2P_USE_CUDA_MEMCPY", 0)) why = "NCCL_P2P_USE_CUDA_MEMCPY";
-  for (int a = 0; !why && a < n; a++)
-    for (int b = a + 1; !why && b < n; b++) {
-      int p2p = 0;
-      if (ncclTopoCheckP2p(comm, comm->topo, a, b, &p2p, nullptr, nullptr, nullptr, nullptr) != ncclSuccess || !p2p)
-        why = "a pair does not go over CUDA P2P";
-    }
+  // Kind 1: every pair over CUDA P2P. Kind 2: two ranks on VRAMShare's direct lane (no CUDA P2P between them, e.g. a
+  // Tesla V100 + RTX 3090 on the closed driver), the buffers shared as the one-shot's are (transport/vramshare.cc).
+  long kind = 0;
+  if (!why) {
+    bool allP2p = true;
+    for (int a = 0; allP2p && a < n; a++)
+      for (int b = a + 1; allP2p && b < n; b++) {
+        int p2p = 0;
+        if (ncclTopoCheckP2p(comm, comm->topo, a, b, &p2p, nullptr, nullptr, nullptr, nullptr) != ncclSuccess || !p2p)
+          allP2p = false;
+      }
+    const char* dw = nullptr;
+    if (allP2p) kind = 1;
+    else if (n == 2 && ncclVramshareDirectPair(comm, 1 - me, &dw)) kind = 2;
+    else why = n == 2 && dw ? dw : "a pair goes neither over CUDA P2P nor (two ranks) over VRAMShare's direct lane";
+  }
   struct vsI8Exchange* ex;
   NCCLCHECK(ncclCalloc(&ex, n));
   struct vsI8Exchange* mine = ex + me;
   mine->on = why == nullptr;
+  mine->kind = kind;
+  mine->fd = -1;
+  struct ncclVramshareOneShotVk* vk = nullptr;
+  std::string vkWhy;
   mine->minBytes = vsI8Setting("NCCL_VRAMSHARE_INT8_MIN", 1 << 20);
   mine->cap = vsI8Setting("NCCL_VRAMSHARE_INT8_MAX", 16 << 20) / 1024 * 1024;
   if (mine->cap < 1024) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_MAX below 1024";
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
-  if (mine->on) {
+  if (mine->on && kind == 2) {
+    mine->size = vsI8Size(n, (size_t)mine->cap);
+    ncclVramshareOneShotVkAlloc(comm, 1 - me, mine->size, &vk, &mine->ptr, &mine->fd, &vkWhy);  // zeroed inside
+    if (vk == nullptr) mine->on = 0, why = "allocating on VRAMShare's direct lane failed";
+  } else if (mine->on) {
     mine->size = vsI8Size(n, (size_t)mine->cap);
     // One reference per rank in this process that maps it through the handle (and releases it there).
     int local = 0;
@@ -80,11 +101,26 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   const bool quiet = !mine->on && vsI8Setting("NCCL_VRAMSHARE_INT8", 0) == 0;
   for (int r = 0; !why && r < n; r++) {
     if (!ex[r].on) why = "off on another rank";
+    else if (ex[r].kind != mine->kind) why = "the ranks see the pairs differently (CUDA P2P on one, VRAMShare on another)";
     else if (ex[r].minBytes != mine->minBytes || ex[r].cap != mine->cap) why = "the ranks' NCCL_VRAMSHARE_INT8_* differ";
   }
+  void* vkPeer = nullptr;
+  if (!why && kind == 2) {  // map the other rank's buffer, then both ranks agree that both mappings work
+    vkPeer = ncclVramshareOneShotVkImport(comm, vk, ex[1 - me].fd, ex[1 - me].size, &vkWhy);
+    int ok[2] = {0, 0};
+    ok[me] = vkPeer != nullptr;
+    NCCLCHECK(bootstrapAllGather(comm->bootstrap, ok, sizeof(int)));
+    if (!ok[me]) why = "this rank could not map the other's buffer";
+    else if (!ok[1 - me]) why = "the other rank could not map this rank's buffer";
+  } else if (n == 2 && ex[1 - me].kind == 2 && ex[1 - me].fd >= 0) {
+    close(ex[1 - me].fd);  // the other rank's dma-buf (a number in this process), not used
+  }
   if (why) {
-    if (me == 0 && !quiet) INFO(NCCL_INIT, "VRAMShare fork: compressed all-reduce (NCCL_VRAMSHARE_INT8) not used: %s", why);
-    if (mine->ptr) NCCLCHECK(ncclCudaFree(mine->ptr, comm->memManager));
+    if (me == 0 && !quiet)
+      INFO(NCCL_INIT, "VRAMShare fork: compressed all-reduce (NCCL_VRAMSHARE_INT8) not used: %s%s%s", why,
+           vkWhy.empty() ? "" : ": ", vkWhy.c_str());
+    if (vk) ncclVramshareOneShotVkFree(vk);
+    else if (mine->ptr) NCCLCHECK(ncclCudaFree(mine->ptr, comm->memManager));
     free(ex);
     return ncclSuccess;
   }
@@ -94,7 +130,11 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->args.n = n;
   s->args.cap = (size_t)mine->cap;
   s->args.buf[me] = (char*)mine->ptr;
-  for (int r = 0; r < n; r++) {
+  s->kind = (int)kind;
+  s->vk = vk;
+  for (int r = 0; kind == 2 && r < n; r++)
+    if (r != me) s->args.buf[r] = (char*)vkPeer;  // freed with vk, not through peerPtr
+  for (int r = 0; kind == 1 && r < n; r++) {
     if (r == me) continue;
     struct vsI8Exchange* pe = ex + r;
     void* p = nullptr;
@@ -128,9 +168,9 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   comm->vramshareInt8 = s;
   free(ex);
   if (me == 0)
-    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: compressed all-reduce over CUDA P2P (int8 + a scale per 32 values) for "
+    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: compressed all-reduce over %s (int8 + a scale per 32 values) for "
          "Sum of f32/bf16/f16 from %zu bytes, up to %zu values, %d blocks (lossy; NCCL_VRAMSHARE_INT8=0: off)",
-         s->minBytes, s->args.cap, s->nBlocks);
+         kind == 2 ? "VRAMShare's direct lane" : "CUDA P2P", s->minBytes, s->args.cap, s->nBlocks);
   return ncclSuccess;
 }
 
@@ -142,6 +182,12 @@ ncclResult_t ncclVramshareInt8Free(struct ncclComm* comm) {
   CUDACHECK(cudaGetDevice(&dev));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
   CUDACHECK(cudaDeviceSynchronize());  // the kernels run on the callers' streams
+  if (s->kind == 2) {
+    ncclVramshareOneShotVkFree(s->vk);  // the other rank's mapping, then this rank's buffer
+    if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
+    free(s);
+    return ncclSuccess;
+  }
   for (int r = 0; r < s->args.n; r++) {
     if (r == s->args.me || s->peerPtr[r] == nullptr) continue;
     if (ncclCuMemEnable()) {
