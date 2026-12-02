@@ -595,6 +595,9 @@ extern int ncclDevKernelRequirements[/*ncclDevKernelCount*/];
 // Table of most specialized kernel function to run given func index.
 extern int const ncclDevFuncRowToId[];
 extern void* const ncclDevKernelForFunc[/*funcIndex*/];
+// VRAMShare fork: the small all-reduce kernel for a data type and two or three ranks, or nullptr (host_table.cc,
+// generated; all_reduce.h, RunWorkBatchVsSmall).
+void* ncclDevKernelVsSmallFor(int datatype, int nRanks);
 extern bool const ncclDevKernelForFuncIsSpecialized[/*funcIndex*/];
 
 // Launch a one-rank reduction on stream.
