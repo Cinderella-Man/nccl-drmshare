@@ -92,6 +92,9 @@ static_assert(NCCL_LL_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL_CLEAN_MASK 
 #define NCCL_P2P_READ 0x02
 #define NCCL_DIRECT_NIC 0x04
 #define NCCL_NVLS_MIN_POLL 0x80
+// VRAMShare fork: the connection's head lives in host memory (system RAM, VRAMShare's direct mode), so an LL sender
+// starts from the head value its last kernel saw (vsHeadSeen) instead of reading it (prims_ll.h, loadSendSync).
+#define NCCL_VRAMSHARE_HEAD_HOST 0x4000
 
 // Number of named barriers supported by CUDA
 #define NCCL_MAX_GROUPS 16
@@ -117,6 +120,7 @@ struct ncclConnInfo {
   struct ncclConnFifo* connFifo; // Used for GPU - Proxy communication
 
   uint64_t step;      // Keep where we are
+  uint64_t vsHeadSeen; // VRAMShare fork: the last head value an LL sender saw on this connection (prims_ll.h)
   uint64_t llLastCleaning;
   ncclNetDeviceHandle_t netDeviceHandle;
 };
