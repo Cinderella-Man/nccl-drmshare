@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "vramshare_int8.h"  // vsInt8Args: every rank's buffer mapped here, this rank, the ranks, the slot size, ownership
 
@@ -131,6 +132,86 @@ template <typename F> __device__ __forceinline__ void vsLastBlock(unsigned* coun
   __syncthreads();
 }
 
+// A unit is 1024 values; lane l of a warp owns one scale block of 32: the 16 values at 16 l and the 16 at 512 + 16 l.
+// So each of a warp's two 16-byte store instructions writes 512 contiguous bytes, and its 32 scales go out as one
+// contiguous 64-byte write (the first version wrote 128-byte runs plus separate 8-byte scale writes: many small PCIe
+// packets, about 13.5 GB/s across the fabric where NCCL's ring moves 20).
+#define VSI8_UNIT 1024
+
+template <typename T> __device__ __forceinline__ void vsLoad16(const T* p, float v[16]);
+template <> __device__ __forceinline__ void vsLoad16<float>(const float* p, float v[16]) {
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    const float4 f = reinterpret_cast<const float4*>(p)[k];
+    v[4 * k] = f.x; v[4 * k + 1] = f.y; v[4 * k + 2] = f.z; v[4 * k + 3] = f.w;
+  }
+}
+template <typename H2, typename T> __device__ __forceinline__ void vsLoad16h(const T* p, float v[16]) {
+#pragma unroll
+  for (int k = 0; k < 2; k++) {
+    const uint4 u = reinterpret_cast<const uint4*>(p)[k];
+    const H2* h = reinterpret_cast<const H2*>(&u);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      float2 f;
+      if constexpr (sizeof(T) == 2 && std::is_same<T, __nv_bfloat16>::value) f = __bfloat1622float2(h[j]);
+      else f = __half22float2(h[j]);
+      v[8 * k + 2 * j] = f.x; v[8 * k + 2 * j + 1] = f.y;
+    }
+  }
+}
+template <> __device__ __forceinline__ void vsLoad16<__nv_bfloat16>(const __nv_bfloat16* p, float v[16]) {
+  vsLoad16h<__nv_bfloat162>(p, v);
+}
+template <> __device__ __forceinline__ void vsLoad16<__half>(const __half* p, float v[16]) { vsLoad16h<__half2>(p, v); }
+
+template <typename T> __device__ __forceinline__ void vsStore16(T* p, const float v[16]);
+template <> __device__ __forceinline__ void vsStore16<float>(float* p, const float v[16]) {
+#pragma unroll
+  for (int k = 0; k < 4; k++)
+    reinterpret_cast<float4*>(p)[k] = make_float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+}
+template <> __device__ __forceinline__ void vsStore16<__nv_bfloat16>(__nv_bfloat16* p, const float v[16]) {
+#pragma unroll
+  for (int k = 0; k < 2; k++) {
+    uint4 u;
+    __nv_bfloat162* h = reinterpret_cast<__nv_bfloat162*>(&u);
+#pragma unroll
+    for (int j = 0; j < 4; j++) h[j] = __floats2bfloat162_rn(v[8 * k + 2 * j], v[8 * k + 2 * j + 1]);
+    reinterpret_cast<uint4*>(p)[k] = u;
+  }
+}
+template <> __device__ __forceinline__ void vsStore16<__half>(__half* p, const float v[16]) {
+#pragma unroll
+  for (int k = 0; k < 2; k++) {
+    uint4 u;
+    __half2* h = reinterpret_cast<__half2*>(&u);
+#pragma unroll
+    for (int j = 0; j < 4; j++) h[j] = __floats2half2_rn(v[8 * k + 2 * j], v[8 * k + 2 * j + 1]);
+    reinterpret_cast<uint4*>(p)[k] = u;
+  }
+}
+// 32 values (this lane's block) -> two 16-byte runs of int8 and one scale.
+__device__ __forceinline__ void vsEnc32(const float v[32], uint4& q0, uint4& q1, __half& sc) {
+  float m = 0.f;
+#pragma unroll
+  for (int i = 0; i < 32; i++) m = fmaxf(m, fabsf(v[i]));
+  sc = __float2half(m / 127.f);
+  const float s = __half2float(sc), inv = s > 0.f ? 1.f / s : 0.f;
+  signed char q[32];
+#pragma unroll
+  for (int i = 0; i < 32; i++) q[i] = (signed char)max(-127, min(127, __float2int_rn(v[i] * inv)));
+  q0 = *reinterpret_cast<const uint4*>(q);
+  q1 = *reinterpret_cast<const uint4*>(q + 16);
+}
+__device__ __forceinline__ void vsDec32(uint4 q0, uint4 q1, __half sch, float v[32]) {
+  const float s = __half2float(sch);
+  const signed char* a = reinterpret_cast<const signed char*>(&q0);
+  const signed char* b = reinterpret_cast<const signed char*>(&q1);
+#pragma unroll
+  for (int i = 0; i < 16; i++) { v[i] = a[i] * s; v[16 + i] = b[i] * s; }
+}
+
 template <typename T>
 __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, long long nu, vsInt8Args a) {
   unsigned* ctl = vsCtl(a.buf[a.me]);
@@ -138,17 +219,21 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   const int lane = threadIdx.x & 31, me = a.me, n = a.n;
   const long long w0 = (long long)blockIdx.x * (VSI8_NT / 32) + (threadIdx.x >> 5);
   const long long nw = (long long)gridDim.x * (VSI8_NT / 32);
+  const int o0 = 16 * lane, o1 = 512 + 16 * lane;  // this lane's two runs within a unit
   // push
   for (long long u = w0; u < nu; u += nw) {
     const int o = vsOwner(a, u);
     if (o == me) continue;
-    float v[4];
-    vsLoad4<T>(in + u * 128 + lane * 4, v);
-    char4 q;
+    float v[32];
+    vsLoad16<T>(in + u * VSI8_UNIT + o0, v);
+    vsLoad16<T>(in + u * VSI8_UNIT + o1, v + 16);
+    uint4 q0, q1;
     __half sc;
-    vsEncode(v, q, sc);
-    *reinterpret_cast<char4*>(vsStg(a, o, me) + u * 128 + lane * 4) = q;
-    if ((lane & 7) == 0) vsSStg(a, o, me)[u * 4 + lane / 8] = sc;
+    vsEnc32(v, q0, q1, sc);
+    int8_t* q = vsStg(a, o, me) + u * VSI8_UNIT;
+    *reinterpret_cast<uint4*>(q + o0) = q0;
+    *reinterpret_cast<uint4*>(q + o1) = q1;
+    vsSStg(a, o, me)[u * 32 + lane] = sc;
   }
   vsLastBlock(ctl + VSI8_CNT + 0, [&]() {
     for (int o = 0; o < n; o++)
@@ -160,24 +245,31 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     }
   __syncthreads();
   for (long long u = a.ownb[me] + w0; u < a.ownb[me + 1]; u += nw) {
-    float s[4];
-    vsLoad4<T>(in + u * 128 + lane * 4, s);
+    float s[32];
+    vsLoad16<T>(in + u * VSI8_UNIT + o0, s);
+    vsLoad16<T>(in + u * VSI8_UNIT + o1, s + 16);
     for (int src = 0; src < n; src++) {
       if (src == me) continue;
-      float v[4];
-      vsDecode(vsStg(a, me, src) + u * 128 + lane * 4, vsSStg(a, me, src) + u * 4 + lane / 8, v);
-      s[0] += v[0]; s[1] += v[1]; s[2] += v[2]; s[3] += v[3];
+      const int8_t* q = vsStg(a, me, src) + u * VSI8_UNIT;
+      float v[32];
+      vsDec32(__ldcg(reinterpret_cast<const uint4*>(q + o0)), __ldcg(reinterpret_cast<const uint4*>(q + o1)),
+              __ldcg(vsSStg(a, me, src) + u * 32 + lane), v);
+#pragma unroll
+      for (int i = 0; i < 32; i++) s[i] += v[i];
     }
-    char4 q;
+    uint4 q0, q1;
     __half sc;
-    vsEncode(s, q, sc);
-    const float d = __half2float(sc);
-    const float r[4] = {q.x * d, q.y * d, q.z * d, q.w * d};  // what the other ranks will decode
-    vsStore4<T>(out + u * 128 + lane * 4, r);
+    vsEnc32(s, q0, q1, sc);
+    float r[32];
+    vsDec32(q0, q1, sc, r);  // what the other ranks will decode
+    vsStore16<T>(out + u * VSI8_UNIT + o0, r);
+    vsStore16<T>(out + u * VSI8_UNIT + o1, r + 16);
     for (int o = 0; o < n; o++) {
       if (o == me) continue;
-      *reinterpret_cast<char4*>(vsSum(a, o) + u * 128 + lane * 4) = q;
-      if ((lane & 7) == 0) vsSSum(a, o)[u * 4 + lane / 8] = sc;
+      int8_t* q = vsSum(a, o) + u * VSI8_UNIT;
+      *reinterpret_cast<uint4*>(q + o0) = q0;
+      *reinterpret_cast<uint4*>(q + o1) = q1;
+      vsSSum(a, o)[u * 32 + lane] = sc;
     }
   }
   vsLastBlock(ctl + VSI8_CNT + 1, [&]() {
@@ -191,20 +283,23 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   __syncthreads();
   for (long long u = w0; u < nu; u += nw) {
     if (vsOwner(a, u) == me) continue;
-    float v[4];
-    vsDecode(vsSum(a, me) + u * 128 + lane * 4, vsSSum(a, me) + u * 4 + lane / 8, v);
-    vsStore4<T>(out + u * 128 + lane * 4, v);
+    const int8_t* q = vsSum(a, me) + u * VSI8_UNIT;
+    float v[32];
+    vsDec32(__ldcg(reinterpret_cast<const uint4*>(q + o0)), __ldcg(reinterpret_cast<const uint4*>(q + o1)),
+            __ldcg(vsSSum(a, me) + u * 32 + lane), v);
+    vsStore16<T>(out + u * VSI8_UNIT + o0, v);
+    vsStore16<T>(out + u * VSI8_UNIT + o1, v + 16);
   }
   vsLastBlock(ctl + VSI8_CNT + 2, [&]() { *reinterpret_cast<volatile unsigned*>(ctl + VSI8_CTR) = e; });
 }
 
-// ty: 0 f32, 1 bf16, 2 f16. count % 128 == 0.
+// ty: 0 f32, 1 bf16, 2 f16. count % VSI8_UNIT == 0.
 cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, const vsInt8Args* a, int nBlocks,
                                     cudaStream_t stream) {
   static const void* const fns[3] = {(const void*)&vsInt8AllReduce<float>,
                                      (const void*)&vsInt8AllReduce<__nv_bfloat16>,
                                      (const void*)&vsInt8AllReduce<__half>};
-  long long nu = (long long)(count / 128);
+  long long nu = (long long)(count / VSI8_UNIT);
   void* args[] = {(void*)&in, (void*)&out, (void*)&nu, (void*)a};
   return cudaLaunchKernel(fns[ty], dim3(nBlocks), dim3(VSI8_NT), args, 0, stream);
 }

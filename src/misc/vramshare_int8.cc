@@ -8,7 +8,7 @@
  * allocator, the ranks exchange descriptors and settings over the bootstrap and every rank maps every other rank's
  * buffer (in one process through the allocation handle, across processes through NCCL's import), as the P2P
  * transport does for its own buffers. Sum all-reduces of f32, bf16 and f16 of NCCL_VRAMSHARE_INT8_MIN bytes and more
- * (default 1 MiB), with a count that is a multiple of 128 and at most the staging's size (NCCL_VRAMSHARE_INT8_MAX
+ * (default 1 MiB), with a count that is a multiple of 1024 and at most the staging's size (NCCL_VRAMSHARE_INT8_MAX
  * values, default 16 Mi), then launch the compressed kernel on the caller's stream and never reach NCCL's planner.
  * Every rank must use the same settings; the setup compares them and leaves the path off on every rank otherwise.
  * Freed at communicator destruction (ncclVramshareInt8Free, from commFree).
@@ -60,8 +60,8 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   struct vsI8Exchange* mine = ex + me;
   mine->on = why == nullptr;
   mine->minBytes = vsI8Setting("NCCL_VRAMSHARE_INT8_MIN", 1 << 20);
-  mine->cap = vsI8Setting("NCCL_VRAMSHARE_INT8_MAX", 16 << 20) / 128 * 128;
-  if (mine->cap < 128) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_MAX below 128";
+  mine->cap = vsI8Setting("NCCL_VRAMSHARE_INT8_MAX", 16 << 20) / 1024 * 1024;
+  if (mine->cap < 1024) mine->on = 0, why = "NCCL_VRAMSHARE_INT8_MAX below 1024";
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
   if (mine->on) {
@@ -165,10 +165,10 @@ ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, 
   if (ty < 0) return ncclSuccess;
   const size_t bytes = info->count * ncclTypeSize(info->datatype);
   // Every rank decides alike: count, type and operation are the same on every rank.
-  if (bytes < s->minBytes || info->count % 128 != 0 || info->count > s->args.cap) return ncclSuccess;
+  if (bytes < s->minBytes || info->count % 1024 != 0 || info->count > s->args.cap) return ncclSuccess;
   if (((uintptr_t)info->sendbuff | (uintptr_t)info->recvbuff) & 15) return ncclSuccess;
   struct vsInt8Args a = s->args;
-  const long long nu = (long long)(info->count / 128);
+  const long long nu = (long long)(info->count / 1024);
   for (int r = 0; r <= a.n; r++) a.ownb[r] = nu * r / a.n;
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
