@@ -35,6 +35,9 @@ struct ncclVramshareInt8 {
 ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm);
 // From commFree: waits for this card's work, unmaps the other ranks' buffers, frees this rank's.
 ncclResult_t ncclVramshareInt8Free(struct ncclComm* comm);
+// Whether an all-reduce of `count` values of `datatype` with `op` qualifies for the compressed path on `comm` (the same
+// on every rank: count, type and operation are). The lane choice (collectives.cc) uses it.
+bool ncclVramshareInt8Qualifies(struct ncclComm* comm, size_t count, ncclDataType_t datatype, ncclRedOp_t op);
 // From taskAppend: launches the call on the compressed path when it qualifies (*done = 1).
 ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, int* done);
 cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, const struct vsInt8Args* a,

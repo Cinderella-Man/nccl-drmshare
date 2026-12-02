@@ -7,6 +7,7 @@
 
 #include "argcheck.h" // Need some checks here since we access comm
 #include "collectives.h"
+#include "vramshare_int8.h"  // VRAMShare fork: the lane for compressed all-reduces
 #include "config/collconfig.h"
 #include "enqueue.h"
 #include "nccl.h"
@@ -201,8 +202,13 @@ ncclResult_t ncclAlltoAllConfig(const void* sendbuff, void* recvbuff, size_t cou
 static inline ncclResult_t ncclAllReduceConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
                                                    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
                                                    cudaStream_t stream, const ncclCollConfig_t* config) {
-  // VRAMShare fork: small all-reduces through the companion communicator (shared memory), large ones through this one
-  comm = vramshareLane(comm, count * ncclTypeSize(datatype));
+  // VRAMShare fork: small all-reduces through the companion communicator (shared memory), large ones through this one;
+  // with the compressed all-reduce on the small lane (NCCL_VRAMSHARE_INT8 on VRAMShare's direct lane), every call it
+  // takes goes there whatever its size: compressed, the direct lane beats the copy engines' lane for large calls too.
+  if (comm && comm->vramshareSmall && ncclVramshareInt8Qualifies(comm->vramshareSmall, count, datatype, op))
+    comm = comm->vramshareSmall;
+  else
+    comm = vramshareLane(comm, count * ncclTypeSize(datatype));
   // clang-format off
   struct ncclInfo info = {ncclFuncAllReduce, "AllReduce",
                           sendbuff, recvbuff, count, datatype, op, 0, comm, stream, /* Args */

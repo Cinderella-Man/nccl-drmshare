@@ -203,6 +203,13 @@ ncclResult_t ncclVramshareInt8Free(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+bool ncclVramshareInt8Qualifies(struct ncclComm* comm, size_t count, ncclDataType_t datatype, ncclRedOp_t op) {
+  struct ncclVramshareInt8* s = comm ? comm->vramshareInt8 : nullptr;
+  if (s == nullptr || op != ncclSum) return false;
+  if (datatype != ncclFloat32 && datatype != ncclBfloat16 && datatype != ncclFloat16) return false;
+  return count * ncclTypeSize(datatype) >= s->minBytes && count % 1024 == 0 && count <= s->args.cap;
+}
+
 ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, int* done) {
   *done = 0;
   struct ncclVramshareInt8* s = comm->vramshareInt8;
