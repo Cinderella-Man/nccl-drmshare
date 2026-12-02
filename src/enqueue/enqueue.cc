@@ -343,6 +343,7 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
 NCCL_PARAM(GraphRegister, "GRAPH_REGISTER", 1);
 
 static bool vramshareSmallKernel();
+static int vramshareOneMsgChannels();
 static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl* task, int nChannels, size_t nBytes,
                                      /*outputs*/ uint32_t* outChunkSize, uint32_t* outDirectFlags,
                                      struct ncclProxyOp* proxyOp);
@@ -890,12 +891,18 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       plan->kernelSpecialized = ncclDevKernelForFuncIsSpecialized[task->devFuncId];
     }
     { // VRAMShare fork: does this collective fit the small all-reduce kernel? The same test as the kernel's
-      // (all_reduce.h) and calcCollChunking's: two or three ranks, one channel, the bytes within the one-message limit.
+      // (all_reduce.h) and calcCollChunking's: two or three ranks, every channel's part (ncclCollCbdPart: countLo on
+      // the first channel, countHi on the last, countMid between) within the one-message limit. With
+      // NCCL_VRAMSHARE_ONE_MSG_CHANNELS=0 one channel only, as before.
+      size_t part = devWork->cbd.countLo;
+      if (devWork->channelHi != devWork->channelLo) part = std::max<size_t>(part, devWork->cbd.countHi);
+      if (devWork->channelHi > devWork->channelLo + 1) part = std::max<size_t>(part, devWork->cbd.countMid);
       bool fits = vramshareSmallKernel() && task->func == ncclFuncAllReduce && task->algorithm == NCCL_ALGO_RING &&
                   task->protocol == NCCL_PROTO_LL && task->opDev.op == ncclDevSum && comm->vramshareOneMsg > 0 &&
-                  (comm->nRanks == 2 || comm->nRanks == 3) && devWork->channelLo == devWork->channelHi &&
+                  (comm->nRanks == 2 || comm->nRanks == 3) &&
+                  (devWork->channelLo == devWork->channelHi || vramshareOneMsgChannels() > 1) &&
                   workNode->workType == ncclDevWorkTypeColl &&
-                  task->count * ncclTypeSize(task->datatype) <= (size_t)comm->vramshareOneMsg &&
+                  part * ncclTypeSize(task->datatype) <= (size_t)comm->vramshareOneMsg &&
                   (plan->vramshareSmall == 0 || plan->vramshareSmallType == (int)task->datatype) &&
                   ncclDevKernelVsSmallFor(task->datatype, comm->nRanks) != nullptr;
       plan->vramshareSmall = (plan->vramshareSmall >= 0 && fits) ? 1 : -1;
@@ -1759,6 +1766,34 @@ static bool vramshareSmallKernel() {
   return v == 1;
 }
 
+// VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG_CHANNELS (default 8): an LL all-reduce (Sum) of two ranks above one channel's
+// one-message limit goes over as many channels as it takes for each part to fit, up to this many and the channels set
+// up, so every part goes in one message (and the plan on the small kernel) instead of NCCL's two-message ring on one
+// channel. An LL all-reduce's channel cell is 4 KiB (ncclComputeCollChannelLayout: 32 KiB of traffic at 8 per byte),
+// the default limit, so the parts are whole cells. Three ranks keep NCCL's choice (their 512 B limit is under a cell).
+// 0 or 1: NCCL's channel count, and the small kernel for one channel only.
+static int vramshareOneMsgChannels() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_ONE_MSG_CHANNELS");
+    v = e ? std::max(0, atoi(e)) : 8;
+  }
+  return v;
+}
+
+static void vramshareOneMsgSpread(struct ncclComm* comm, struct ncclTaskColl* info, size_t nBytes) {
+  int lim = vramshareOneMsgChannels();
+  if (lim <= 1 || comm->nRanks != 2 || comm->vramshareOneMsg <= 0) return;
+  if (info->func != ncclFuncAllReduce || info->algorithm != NCCL_ALGO_RING || info->protocol != NCCL_PROTO_LL ||
+      info->opDev.op != ncclDevSum)
+    return;
+  size_t one = (size_t)comm->vramshareOneMsg;
+  if (nBytes <= one) return;
+  int need = (int)DIVUP(nBytes, one);
+  if (need > std::min(lim, comm->nChannels)) return;
+  info->nMaxChannels = std::max<int>(info->nMaxChannels, need);
+}
+
 // VRAMShare fork: NCCL_VRAMSHARE_FAST_ORDER (default 1): launches that follow each other on one user stream skip the
 // device stream's two waits (see struct ncclStrongStream in strongstream.h). 0: NCCL's own order every time.
 static bool vramshareFastOrder() {
@@ -2390,6 +2425,7 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
       info->nWarps = slot->nWarps;
       if (simInfo) simInfo->estimatedTime = slot->timeUs;
       info->nMaxChannels = slot->maxChannels == 0 ? info->nMaxChannels : slot->maxChannels;
+      vramshareOneMsgSpread(comm, info, nBytes);
       return ncclSuccess;
     }
   }
@@ -2437,6 +2473,7 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
     key.maxChannels = bestTuning.maxChannels; key.timeUs = bestTuning.timeUs;
     *slot = key;
   }
+  vramshareOneMsgSpread(comm, info, nBytes);
   return ncclSuccess;
 }
 
