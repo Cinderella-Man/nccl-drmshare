@@ -1,0 +1,40 @@
+/*************************************************************************
+ * VRAMShare fork: the compressed all-reduce over CUDA P2P (NCCL_VRAMSHARE_INT8=1, opt-in: lossy;
+ * device/vramshare_int8.cu, misc/vramshare_int8.cc).
+ *************************************************************************/
+#ifndef NCCL_VRAMSHARE_INT8_H_
+#define NCCL_VRAMSHARE_INT8_H_
+
+#include "nccl.h"
+#include <cuda_runtime.h>
+#include <stddef.h>
+
+struct ncclComm;
+struct ncclInfo;
+
+#define VSI8_MAXRANKS 8
+struct vsInt8Args {
+  char* buf[VSI8_MAXRANKS];
+  int me, n;
+  size_t cap;
+  long long ownb[VSI8_MAXRANKS + 1];
+};
+
+struct ncclVramshareInt8 {
+  struct vsInt8Args args;      // every rank's buffer mapped here; ownership computed per call
+  char* peerPtr[VSI8_MAXRANKS];  // mappings to free (nullptr for this rank)
+  int samePid[VSI8_MAXRANKS];
+  size_t minBytes;             // Sum all-reduces of f32 / bf16 / f16 from minBytes (and count <= cap) take this path
+  int nBlocks;
+};
+
+// At the end of communicator setup, on every rank (a collective step: it exchanges with every rank).
+ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm);
+// From commFree: waits for this card's work, unmaps the other ranks' buffers, frees this rank's.
+ncclResult_t ncclVramshareInt8Free(struct ncclComm* comm);
+// From taskAppend: launches the call on the compressed path when it qualifies (*done = 1).
+ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, int* done);
+cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int ty, const struct vsInt8Args* a,
+                                    int nBlocks, cudaStream_t stream);
+
+#endif

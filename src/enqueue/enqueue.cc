@@ -7,6 +7,7 @@
 
 #include "enqueue.h"
 #include "vramshare_oneshot.h"  // VRAMShare fork
+#include "vramshare_int8.h"     // VRAMShare fork
 #include "argcheck.h"
 #include "coll_net.h"
 #include "gdrwrap.h"
@@ -3670,6 +3671,13 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     struct ncclDevRedOpFull opDev;
     NCCLCHECK(hostToDevRedOp(&opDev, info->op, info->datatype, comm));
 
+    // VRAMShare fork: a large Sum all-reduce with NCCL_VRAMSHARE_INT8=1 launches the compressed kernel right here
+    // (misc/vramshare_int8.cc), as a one-rank call does below.
+    if (comm->vramshareInt8 != nullptr && !hasLaunchCompletionEvent && opDev.op == ncclDevSum) {
+      int done = 0;
+      NCCLCHECK(ncclVramshareInt8Try(comm, info, &done));
+      if (done) return ncclSuccess;
+    }
     // VRAMShare fork: a two-rank Sum all-reduce in the one-shot range launches its own kernel right here
     // (misc/vramshare_oneshot.cc), as a one-rank call does below.
     if (comm->vramshareOneShot != nullptr && !hasLaunchCompletionEvent && opDev.op == ncclDevSum) {

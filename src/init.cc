@@ -24,6 +24,7 @@
 #include "enqueue.h"
 #include "graph.h"
 #include "vramshare_oneshot.h"  // VRAMShare fork
+#include "vramshare_int8.h"     // VRAMShare fork
 #include "graph/topo.h"
 #include "argcheck.h"
 #include "ras.h"
@@ -301,6 +302,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
   NCCLCHECK(ncclVramshareOneShotFree(comm));  // VRAMShare fork: the two-rank one-shot all-reduce's buffers
+  NCCLCHECK(ncclVramshareInt8Free(comm));     // VRAMShare fork: the compressed all-reduce's buffers
 
   if (comm->symmetricSupport) {
     NCCLCHECK(ncclSymkFinalize(comm));
@@ -2156,6 +2158,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(devCommSetup(comm), ret, fail);
   // VRAMShare fork: the two-rank one-shot all-reduce's buffers (misc/vramshare_oneshot.cc; exchanges with the other rank)
   NCCLCHECKGOTO(ncclVramshareOneShotSetup(comm), ret, fail);
+  // VRAMShare fork: the compressed all-reduce's buffers (misc/vramshare_int8.cc; exchanges with every rank)
+  NCCLCHECKGOTO(ncclVramshareInt8Setup(comm), ret, fail);
 
   // After devCommSetup so the host-pinned workStarted/workCompleted buffers exist.
   NCCLCHECKGOTO(ncclProfilerThreadCreate(comm, parent), ret, fail);
