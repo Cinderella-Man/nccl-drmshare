@@ -321,10 +321,17 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
     out("// coverity[declaration]\n")
     out("__global__ void %s(ncclDevKernelArgs4K const);\n" % sym)
     if cudart != 0: out("#endif\n")
+  # VRAMShare fork: the small all-reduce kernels (all_reduce.h, RunWorkBatchVsSmall), declared here and listed in
+  # ncclDevKernelList below, so initKernels (enqueue.cc) sets their attributes (dynamic shared memory) like any kernel.
+  vssmall_kernels = [(vssmall_kernel_suffix(fn, nr), required_cuda(*fn)[0]) for fn in vssmall_funcs for nr in (2, 3)]
+  for (vs, cudart) in vssmall_kernels:
+    if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
+    out("__global__ void ncclDevKernel_%s(ncclDevKernelArgs4K const);\n" % vs)
+    if cudart != 0: out("#endif\n")
   out("\n")
 
   # List of all kernel function pointers.
-  out("extern int const ncclDevKernelCount = %d;\n" % len(kernel_funcs))
+  out("extern int const ncclDevKernelCount = %d;\n" % (len(kernel_funcs) + len(vssmall_kernels)))
   out("void* ncclDevKernelList[] = {\n")
   index = 0
   for kfn in kernel_funcs:
@@ -332,6 +339,11 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
     sym = kernel_full_name(kfn)
     if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
     out("/*%4d*/ (void*)%s,\n" % (index, sym));
+    if cudart != 0: out("#else\n" "/*%4d*/ nullptr,\n" "#endif\n" % index)
+    index += 1
+  for (vs, cudart) in vssmall_kernels:
+    if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
+    out("/*%4d*/ (void*)ncclDevKernel_%s,\n" % (index, vs))
     if cudart != 0: out("#else\n" "/*%4d*/ nullptr,\n" "#endif\n" % index)
     index += 1
   out("nullptr};\n")
@@ -342,6 +354,8 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
     cudart,_ = required_cuda(*kfn)
     sym = kernel_full_name(kfn)
     out("  %7d, /*%4d %s*/\n" % (cudart or 0, index, sym));
+  for i, (vs, cudart) in enumerate(vssmall_kernels):
+    out("  %7d, /*%4d ncclDevKernel_%s*/\n" % (cudart or 0, len(kernel_funcs) + i, vs));
   out("};\n")
   out("\n")
 
@@ -370,12 +384,6 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
   out("0};\n")
   out("\n")
   # VRAMShare fork: the small all-reduce kernels by data type (nullptr if this build has none for it).
-  for fn in vssmall_funcs:
-    cudart, _ = required_cuda(*fn)
-    if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
-    for nr in (2, 3):
-      out("__global__ void ncclDevKernel_%s(ncclDevKernelArgs4K const);\n" % vssmall_kernel_suffix(fn, nr))
-    if cudart != 0: out("#endif\n")
   out("void* ncclDevKernelVsSmallFor(int datatype, int nRanks) {\n")
   out("  if (nRanks != 2 && nRanks != 3) return nullptr;\n")
   out("  switch (datatype) {\n")

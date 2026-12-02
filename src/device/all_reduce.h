@@ -92,7 +92,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 // it writes the output. Both ranks compute op(peer, own) from the same two values (sum, prod, min, max and PreMulSum
 // are commutative), so the results are bit-identical on both ranks, as with the ring.
 template <typename T, typename RedOp, typename Proto>
-__device__ __forceinline__ void runRingTwoRanksOneMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
+__device__ __forceinline__ void runRingTwoRanksOneMsgBody(int tid, int nthreads, struct ncclDevWorkColl* work) {
   ncclRing* ring = &ncclShmem.channel.ring;
   ssize_t gridOffset;
   ssize_t channelCount;
@@ -112,6 +112,16 @@ __device__ __forceinline__ void runRingTwoRanksOneMsg(int tid, int nthreads, str
     prims.recvReduceCopy(gridOffset + elemOffset, gridOffset + elemOffset, (int)min(chunkCount, channelCount - elemOffset),
                          /*postOp=*/true);
   }
+}
+
+// The ring kernel calls it out of line, as the three-rank path below: inline, the code of the paths it does not run
+// slowed every LL all-reduce (two RTX 3090s over CUDA P2P, 8 KiB: 8.94-8.98 us with both paths out of line, 9.12-9.15
+// with this one inline, 2026-12-02). A small all-reduce runs on the small kernel (RunWorkBatchVsSmall), where the
+// path is inline; the ring kernel's call is for a plan the small kernel does not take (several collectives of
+// different kinds), and costs about 0.8 us.
+template <typename T, typename RedOp, typename Proto>
+__device__ __noinline__ void runRingTwoRanksOneMsg(int tid, int nthreads, struct ncclDevWorkColl* work) {
+  runRingTwoRanksOneMsgBody<T, RedOp, Proto>(tid, nthreads, work);
 }
 
 // VRAMShare fork (NCCL_VRAMSHARE_ONE_MSG, three ranks): the ring all-reduce for three ranks in two messages instead
@@ -901,7 +911,7 @@ struct RunWorkBatchVsSmall {
                       &channelCount, &chunkCount);
       if ((ncclShmem.comm.nRanks == 2 || ncclShmem.comm.nRanks == 3) && ncclShmem.comm.vramshareOneMsg > 0 &&
           channelCount * (ssize_t)sizeof(T) <= (ssize_t)ncclShmem.comm.vramshareOneMsg) {
-        if (NR != 3 && ncclShmem.comm.nRanks == 2) runRingTwoRanksOneMsg<T, RedOp, ProtoLL>(tid, subtn, work);
+        if (NR != 3 && ncclShmem.comm.nRanks == 2) runRingTwoRanksOneMsgBody<T, RedOp, ProtoLL>(tid, subtn, work);
         else if (NR != 2 && ncclShmem.comm.nRanks == 3) runRingThreeRanksTwoMsgBody<T, RedOp, ProtoLL>(tid, subtn, work);
         else runRingCall<T, RedOp, ProtoLL>(tid, subtn, work);
       } else {
