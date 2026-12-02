@@ -134,6 +134,10 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->args.me = me;
   s->args.n = n;
   s->args.cap = (size_t)mine->cap;
+  s->args.skip = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_SKIP", 0) & 7;
+  if (s->args.skip)
+    WARN("VRAMShare fork: NCCL_VRAMSHARE_INT8_SKIP=%d: a diagnostic, the compressed all-reduce's results are wrong",
+         s->args.skip);
   s->args.buf[me] = (char*)mine->ptr;
   s->kind = (int)kind;
   s->vk = vk;

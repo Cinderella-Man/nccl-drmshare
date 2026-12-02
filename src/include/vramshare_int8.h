@@ -18,6 +18,8 @@ struct vsInt8Args {
   int me, n;
   size_t cap;
   long long ownb[VSI8_MAXRANKS + 1];
+  int skip;  // NCCL_VRAMSHARE_INT8_SKIP (diagnostic: wrong results): 1 skips the push's work, 2 the reduce's, 4 the
+             // gather's; the flags and barriers stay, so a phase's cost shows as the time it no longer adds
 };
 
 struct ncclVramshareOneShotVk;

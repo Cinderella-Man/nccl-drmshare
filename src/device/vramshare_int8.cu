@@ -324,7 +324,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   const long long nw = (long long)gridDim.x * (VSI8_NT / 32);
   const int o0 = 16 * lane, o1 = 512 + 16 * lane;  // this lane's two runs within a unit
   // push
-  for (long long u = w0; u < nu; u += nw) {
+  for (long long u = (a.skip & 1) ? nu : w0; u < nu; u += nw) {
     const int o = vsOwner(a, u);
     if (o == me) continue;
     float v[32];
@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     while (vsLdAcquire(ctl + VSI8_RS + threadIdx.x) < e) {
     }
   __syncthreads();
-  for (long long u = a.ownb[me] + w0; u < a.ownb[me + 1]; u += nw) {
+  for (long long u = (a.skip & 2) ? a.ownb[me + 1] : a.ownb[me] + w0; u < a.ownb[me + 1]; u += nw) {
     float s[32];
     vsLoad16<T>(in + u * VSI8_UNIT + o0, s);
     vsLoad16<T>(in + u * VSI8_UNIT + o1, s + 16);
@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     while (vsLdAcquire(ctl + VSI8_AG + threadIdx.x) < e) {
     }
   __syncthreads();
-  for (long long u = w0; u < nu; u += nw) {
+  for (long long u = (a.skip & 4) ? nu : w0; u < nu; u += nw) {
     if (vsOwner(a, u) == me) continue;
     uint4 q0, q1;
     vsGetB<BITS>(vsSum(a, me) + u * UB, lane, q0, q1);
