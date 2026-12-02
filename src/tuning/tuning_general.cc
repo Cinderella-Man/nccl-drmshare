@@ -110,6 +110,14 @@ ncclResult_t ncclTuningSetThreadThresholds(struct ncclComm* comm) {
     comm->tuningContext.maxThreads[NCCL_ALGO_TREE][NCCL_PROTO_LL128] =
       ncclTuningGetNthreads("NCCL_LL128_NTHREADS", ncclParamLl128Nthreads(), NCCL_LL128_MAX_NTHREADS / 4,
                             NCCL_LL128_MAX_NTHREADS, NCCL_LL128_MAX_NTHREADS);
+  // VRAMShare fork: fewer threads for the ring over CUDA P2P on PCIe, sm_86 (cost_model.cc, ncclVramshareP2pThreads).
+  if (ncclVramshareP2pThreads(comm)) {
+    if (ncclParamNthreads() == -2) {
+      comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE] = 256;
+      comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL] = 256;
+    }
+    if (ncclParamLl128Nthreads() == -2) comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL128] = 320;
+  }
 
   // Set per-thread amount of work before we increase nThreads and nChannels
   for (int a = 0; a < NCCL_NUM_ALGORITHMS; a++) {

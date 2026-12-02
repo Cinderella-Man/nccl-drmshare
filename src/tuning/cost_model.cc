@@ -222,6 +222,21 @@ int ncclVramshareOneMsgBig(struct ncclComm* comm) {
   return n;
 }
 
+// VRAMShare fork: fewer threads per channel for every all-sm_86 communicator over CUDA P2P on PCIe (the LL128 test,
+// any number of ranks; tuning_general.cc). On three RTX 3090s (Ryzen 9 5900X, X570), with
+// NCCL_NTHREADS=256 and NCCL_LL128_NTHREADS=320 instead of 512 and 640: LL 3-5 % faster at 16-64 KiB on two and three
+// ranks, LL128 5-13 % faster at 64-512 KiB, Simple 2-3.5 % at 1 MiB and 1.5-2 % more bandwidth at 2 MiB, no size
+// slower. A user's NCCL_NTHREADS or NCCL_LL128_NTHREADS wins; NCCL_VRAMSHARE_P2P_THREADS=0 keeps NVIDIA's counts.
+int ncclVramshareP2pThreads(struct ncclComm* comm) {
+  if (vramshareLl128Setting("NCCL_VRAMSHARE_P2P_THREADS", 1) == 0) return 0;
+  const char* why = vramshareP2pPcieWhyNot(comm);
+  if (why) return 0;
+  INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: ring threads over CUDA P2P on PCIe: LL and Simple %s, LL128 %s "
+       "(NCCL_VRAMSHARE_P2P_THREADS=0: NVIDIA's counts)", getenv("NCCL_NTHREADS") ? "as set" : "256",
+       getenv("NCCL_LL128_NTHREADS") ? "as set" : "320");
+  return 1;
+}
+
 int ncclVramshareOneMsgThreads() { return (int)vramshareLl128Setting("NCCL_VRAMSHARE_ONE_MSG_NTHREADS", 128); }
 double ncclVramshareOneMsgSimpleLat() { return vramshareLl128Setting("NCCL_VRAMSHARE_ONE_MSG_SIMPLE_LAT", 16.0); }
 
