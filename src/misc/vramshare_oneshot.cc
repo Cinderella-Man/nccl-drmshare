@@ -105,7 +105,7 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
     off = setting >= 2 ? "more than 8 ranks" : "more than three ranks (measured on three; NCCL_VRAMSHARE_ONESHOTN=2 allows up to 8)";
   else if (vsOneShotSetting("NCCL_P2P_USE_CUDA_MEMCPY", 0) != 0) off = "NCCL_P2P_USE_CUDA_MEMCPY is set";
   // Kind 1: CUDA P2P where the fork allows LL128 over PCIe. Kind 2: VRAMShare's direct lane on every pair (its mapping
-  // carries the same PCIe writes; lines arrive whole on AMD hosts with sm_86 cards, checked on LLMRig's RTX 3090s).
+  // carries the same PCIe writes; lines arrive whole on AMD hosts with sm_86 cards, checked on three RTX 3090s on an X570 board).
   for (int q = 0; q < VS_ONESHOT_MAXRANKS; q++) me->fdFor[q] = -1;
   if (off == nullptr) {
     if (ncclVramshareLl128Pcie(comm)) {
