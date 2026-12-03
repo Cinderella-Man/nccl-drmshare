@@ -73,13 +73,25 @@ template <int UB> __device__ __forceinline__ __half* vsSSumU(const vsInt8Args& a
   return a.inl ? reinterpret_cast<__half*>(vsRec<UB>(a, r, a.n, u) + UB) : vsSSum(a, r) + u * 32;
 }
 
+// Below sm_70 PTX has no .acquire / .release (the CUDA 12 build's sm_50-sm_61): a volatile access and a system fence on
+// the other side of it give the same order.
 __device__ __forceinline__ unsigned vsLdAcquire(const unsigned* p) {
   unsigned v;
+#if __CUDA_ARCH__ >= 700
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+#else
+  v = *reinterpret_cast<const volatile unsigned*>(p);
+  __threadfence_system();
+#endif
   return v;
 }
 __device__ __forceinline__ void vsStRelease(unsigned* p, unsigned v) {
+#if __CUDA_ARCH__ >= 700
   asm volatile("st.release.sys.global.u32 [%0], %1;\n" ::"l"(p), "r"(v) : "memory");
+#else
+  __threadfence_system();
+  *reinterpret_cast<volatile unsigned*>(p) = v;
+#endif
 }
 __device__ __forceinline__ int vsOwner(const vsInt8Args& a, long long u) {
   int r = a.n - 1;
