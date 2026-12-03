@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   // This warp's items among cnt: dealt across the grid by warp (order 0), or each block one contiguous stretch with its
   // warps side by side (order 1: a block writes one long run, as NCCL's channels do).
   auto span = [&](long long cnt, long long& j0, long long& j1, long long& js) {
-    if (a.order) {
+    if (a.order == 1) {
       const long long per = (cnt + gridDim.x - 1) / gridDim.x, b0 = (long long)blockIdx.x * per;
       j0 = b0 + (threadIdx.x >> 5);
       j1 = b0 + per < cnt ? b0 + per : cnt;
@@ -393,10 +393,7 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   };
   long long j0, j1, js;
   // push: the units other ranks own
-  span((a.skip & 1) ? 0 : nu - mn, j0, j1, js);
-  for (long long j = j0; j < j1; j += js) {
-    const long long u = j < mb ? j : j + mn;
-    const int o = vsOwner(a, u);
+  auto pushUnit = [&](long long u, int o) {
     float v[32];
     vsLoad16g<T>(in, u * VSI8_UNIT + o0, count, v);
     vsLoad16g<T>(in, u * VSI8_UNIT + o1, count, v + 16);
@@ -407,6 +404,29 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     const int d = a.pull ? me : o;  // pull: into this rank's own outbox (its slot in its own buffer)
     vsPutB<BITS>(vsStgU<UB>(a, d, me, u), lane, q0, q1);
     vsSStgU<UB>(a, d, me, u)[lane] = sc;
+  };
+  if (a.order == 2) {
+    // Order 2: each block takes a contiguous piece of every other owner's stretch and alternates between them, warp
+    // step by warp step: every block writes one long run per destination, and every destination is fed by every block
+    // (order 1 gave each destination half the blocks, so the slow link's half set the time).
+    for (long long k = (a.skip & 1) ? (1ll << 62) : (threadIdx.x >> 5);; k += VSI8_NT / 32) {
+      bool any = false;
+      for (int o = 0; o < n; o++) {
+        if (o == me) continue;
+        const long long lo = a.ownb[o], len = a.ownb[o + 1] - lo, per = (len + gridDim.x - 1) / gridDim.x;
+        const long long s0 = lo + (long long)blockIdx.x * per, s1 = s0 + per < lo + len ? s0 + per : lo + len;
+        if (s0 + k >= s1) continue;
+        any = true;
+        pushUnit(s0 + k, o);
+      }
+      if (!any) break;
+    }
+  } else {
+    span((a.skip & 1) ? 0 : nu - mn, j0, j1, js);
+    for (long long j = j0; j < j1; j += js) {
+      const long long u = j < mb ? j : j + mn;
+      pushUnit(u, vsOwner(a, u));
+    }
   }
   vsLastBlock(ctl + VSI8_CNT + 0, [&]() {
     for (int o = 0; o < n; o++)
