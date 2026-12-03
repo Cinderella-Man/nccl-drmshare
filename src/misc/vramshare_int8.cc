@@ -259,8 +259,11 @@ ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, 
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
+  int capturing = 0;
+  NCCLCHECK(ncclVramshareOrderBegin(comm, info->stream, &capturing));  // misc/vramshare_oneshot.cc
   cudaError_t err = ncclVramshareInt8Launch(info->recvbuff, info->sendbuff, info->count, ty, s->bits, s->rot, &a, s->nBlocks,
                                             info->stream);
+  if (err == cudaSuccess) NCCLCHECK(ncclVramshareOrderEnd(comm, info->stream, capturing));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
   if (err != cudaSuccess) {
     WARN("VRAMShare fork: compressed all-reduce launch failed: %s", cudaGetErrorString(err));

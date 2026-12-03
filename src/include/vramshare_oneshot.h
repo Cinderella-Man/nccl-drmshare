@@ -61,6 +61,13 @@ void ncclVramshareOneShotVkFree(struct ncclVramshareOneShotVk* vk);
 cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, int ty, int shape, char* mine,
                                        char* peer, size_t region, int nBlocks, int nThreads, cudaStream_t stream);
 
+// NCCL runs one communicator's kernels in order even across user streams. The fork's own kernels launch on the caller's
+// stream right away, so they keep that order themselves: OrderBegin before such a launch (a launch on another stream
+// than the previous one first waits for it), OrderEnd after it (records the event; inside a graph capture as an
+// external event node, so every replay records it and the next live launch waits for the replay).
+ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int* capturing);
+ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int capturing);
+
 // The LL128 one-shot (device/vramshare_oneshot.cu), shape 0 one step, 1 two steps (three or more ranks); count's bytes a
 // multiple of 8.
 cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, int shape, const struct VsOneShotNArgs* args,
