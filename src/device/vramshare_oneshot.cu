@@ -167,13 +167,13 @@ cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, 
  * card 2(n-1)/n of the data goes out (the ring's amount; the one-step shape sends n-1 times the data) in two hops (the
  * ring: 2(n-1)). Standalone on three RTX 3090s: 20 KiB 10.3 against NCCL's 15.2 us, 32-48 KiB -38 %, 128 KiB -16 %.
  *
- * Layout (VsOneShotNArgs): over CUDA P2P each rank has one buffer, bytes 512-1023 its per-block call counters (64-bit,
- * so a line's flag never repeats), from 4096 one region per block, parity, step and source rank: 4096 + (((b * 2 + p) *
- * 2 + step) * nRanks + s) * region (the one-step shape uses step 0); over VRAMShare's direct lane one buffer per pair
- * (the same without the source index). Block b of every rank takes the same lines (the split depends only on
- * the count), writes them into slot `rank` of block b's regions in the other ranks' buffers, and reads slot s of its
- * own. A region is written again only two calls of that block later (both shapes count on the same counters), after
- * its readers have sent the call in between, i.e. after their kernel of the earlier call ended.
+ * Layout (VsOneShotNArgs, compact since 2026-12-03): the call's parity picks one of two halves; inside it a call packs
+ * its slots by its own lines per block (block, step, source), so a small call's lines lie close together in the other
+ * card's memory (with fixed per-block regions sized for 384 KiB, 96-128 KiB calls were 1-4 % slower). Because slots
+ * move with the call's size, a line's flag is the call's number, one per call for every block (the last block to
+ * finish advances it), never a per-block count: a stale line from any earlier call can never match. A half is written
+ * again only two calls later, after its readers have sent the call in between, i.e. after their kernel of the earlier
+ * call ended. Bytes 512-519 of the counter buffer: the call counter (64-bit); 520-523: the blocks' finish ticket.
  *************************************************************************/
 namespace {
 
@@ -219,6 +219,19 @@ template <int TY> __device__ __forceinline__ uint64_t vsSumWords(const uint64_t*
   return r;
 }
 
+// The last block of a call to finish advances the call counter (every block read it at its start; the next call is a
+// later kernel, which sees the write).
+__device__ __forceinline__ void vsCallDone(unsigned long long* cnt, int nb, unsigned long long e) {
+  if (threadIdx.x != 0) return;
+  unsigned* ticket = reinterpret_cast<unsigned*>(cnt + 1);
+  __threadfence();
+  if (atomicAdd(ticket, 1u) == (unsigned)(nb - 1)) {
+    *reinterpret_cast<volatile unsigned*>(ticket) = 0;
+    *reinterpret_cast<volatile unsigned long long*>(cnt) = e;
+    __threadfence();
+  }
+}
+
 template <int TY, bool AL>
 __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out, size_t nw, VsOneShotNArgs a) {
   const int b = blockIdx.x, nb = gridDim.x, t = threadIdx.x, nt = blockDim.x;
@@ -226,20 +239,22 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
   const int rank = a.rank, nr = a.nRanks;
   unsigned long long* cnt = a.cnt;
   __shared__ unsigned long long sEpoch;
-  if (t == 0) sEpoch = cnt[b] + 1;
+  if (t == 0) sEpoch = *reinterpret_cast<volatile unsigned long long*>(cnt) + 1;  // one number per call, every block
   __syncthreads();
   const uint64_t e = sEpoch;
   const size_t nl = (nw + 14) / 15, per = (nl + nb - 1) / nb;
   const size_t L0 = min(nl, (size_t)b * per), L1 = min(nl, L0 + per);
   const size_t k0 = j < 7 ? 2 * j : 14;  // lane j of a line carries data words 2j, 2j+1, or word 14 and the flag
-  const size_t base = (size_t)((b * 2 + (int)(e & 1)) * 2) * a.stride;  // step 0's slots
+  const size_t cr = per * 128, hb = (size_t)(e & 1) * a.half;  // this call's slot size; its parity's half
+  const size_t base = hb + (size_t)(b * 2) * a.srcMul * cr;      // block b, step 0
+  const size_t dOff = base + (a.srcMul > 1 ? (size_t)rank * cr : 0);
   // Send: this block's lines, 4 per warp and step, into slot `rank` of every other rank's region
   for (size_t L = L0 + (size_t)w * 4 + sub; L - sub < L1; L += (size_t)nwarp * 4) {
     if (L >= L1) continue;
     const size_t i0 = L * 15 + k0;
     const uint64_t x = i0 < nw ? vsLdw<AL>(in, i0) : 0;
     const uint64_t y = j < 7 ? (i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0) : e;
-    const size_t off = base + (L - L0) * 128 + j * 16;
+    const size_t off = dOff + (L - L0) * 128 + j * 16;
     for (int q = 0; q < nr; q++)
       if (q != rank) vsSt128(a.dst[q] + off, x, y);
   }
@@ -253,7 +268,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
         wa[q] = ok && i0 < nw ? vsLdw<AL>(in, i0) : 0;
         wc[q] = ok && j < 7 && i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0;
       } else {
-        const char* src = a.src[q] + base + (L - L0) * 128 + j * 16;
+        const char* src = a.src[q] + base + (a.srcMul > 1 ? (size_t)q * cr : 0) + (L - L0) * 128 + j * 16;
         uint64_t x = 0, y = e;
         if (ok) vsLd128(src, x, y);
         while (__any_sync(0xffffffffu, j == 7 && y != e)) {
@@ -269,7 +284,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
     }
   }
   __syncthreads();
-  if (t == 0) cnt[b] = e;
+  vsCallDone(cnt, nb, e);
 }
 
 
@@ -280,12 +295,14 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
   const int rank = a.rank, nr = a.nRanks;
   unsigned long long* cnt = a.cnt;
   __shared__ unsigned long long sEpoch;
-  if (t == 0) sEpoch = cnt[b] + 1;
+  if (t == 0) sEpoch = *reinterpret_cast<volatile unsigned long long*>(cnt) + 1;  // one number per call, every block
   __syncthreads();
   const uint64_t e = sEpoch;
   const size_t nl = (nw + 14) / 15, C = (nl + nr - 1) / nr, per = (C + nb - 1) / nb;
   const size_t k0 = j < 7 ? 2 * j : 14;
-  const size_t base0 = (size_t)((b * 2 + (int)(e & 1)) * 2) * a.stride, base1 = base0 + a.stride;
+  const size_t cr = per * 128, hb = (size_t)(e & 1) * a.half;
+  const size_t base0 = hb + (size_t)(b * 2) * a.srcMul * cr, base1 = base0 + (size_t)a.srcMul * cr;  // steps 0 and 1
+  auto slot = [&](int k) -> size_t { return a.srcMul > 1 ? (size_t)k * cr : 0; };
   // block b's lines of chunk q: [a0, a1)
   auto range = [&](int q, size_t& a0, size_t& a1) {
     const size_t c0 = min(nl, (size_t)q * C), c1 = min(nl, c0 + C);
@@ -302,7 +319,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
       const size_t i0 = L * 15 + k0;
       const uint64_t x = i0 < nw ? vsLdw<AL>(in, i0) : 0;
       const uint64_t y = j < 7 ? (i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0) : e;
-      vsSt128(a.dst[q] + base0 + (L - A0) * 128 + j * 16, x, y);
+      vsSt128(a.dst[q] + base0 + slot(rank) + (L - A0) * 128 + j * 16, x, y);
     }
   }
   // This rank's chunk: add the inputs in rank order, write the sum, send it on (slot `rank` of step 1)
@@ -316,7 +333,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
         wa[q] = ok && i0 < nw ? vsLdw<AL>(in, i0) : 0;
         wc[q] = ok && j < 7 && i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0;
       } else {
-        const char* src = a.src[q] + base0 + (L - A0) * 128 + j * 16;
+        const char* src = a.src[q] + base0 + slot(q) + (L - A0) * 128 + j * 16;
         uint64_t x = 0, y = e;
         if (ok) vsLd128(src, x, y);
         while (__any_sync(0xffffffffu, j == 7 && y != e)) {
@@ -330,7 +347,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
       const uint64_t sa = vsSumWords<TY>(wa, nr), sc = j < 7 ? vsSumWords<TY>(wc, nr) : e;
       if (i0 < nw) vsStw<AL>(out, i0, sa);
       if (j < 7 && i0 + 1 < nw) vsStw<AL>(out, i0 + 1, sc);
-      const size_t off = base1 + (L - A0) * 128 + j * 16;
+      const size_t off = base1 + slot(rank) + (L - A0) * 128 + j * 16;
       for (int q = 0; q < nr; q++)
         if (q != rank) vsSt128(a.dst[q] + off, sa, sc);
     }
@@ -342,7 +359,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
     for (size_t L = A0 + (size_t)w * 4 + sub; L - sub < A1; L += (size_t)nwarp * 4) {
       const bool ok = L < A1;
       const size_t i0 = L * 15 + k0;
-      const char* src = a.src[q] + base1 + (L - A0) * 128 + j * 16;
+      const char* src = a.src[q] + base1 + slot(q) + (L - A0) * 128 + j * 16;
       uint64_t x = 0, y = e;
       if (ok) vsLd128(src, x, y);
       while (__any_sync(0xffffffffu, j == 7 && y != e)) {
@@ -355,7 +372,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
     }
   }
   __syncthreads();
-  if (t == 0) cnt[b] = e;
+  vsCallDone(cnt, nb, e);
 }
 
 }  // namespace

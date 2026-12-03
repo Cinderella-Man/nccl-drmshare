@@ -147,23 +147,26 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   }
   me->hostHash = comm->peerInfo[rank].hostHash;
   me->pidHash = comm->peerInfo[rank].pidHash;
-  // A region holds the most lines any block gets over the range (a line: 120 data bytes)
-  size_t maxLines = 0;
-  for (size_t s = 128;; s += 128) {
+  // A half (one parity) holds the largest call's packed slots: blocks x 2 steps x source slots x lines per block
+  // (a line: 120 data bytes in 128); srcMul: source slots per buffer (n over CUDA P2P, 1 per pair on the direct lane)
+  const int srcMul = me->kind == 2 ? 1 : n;
+  size_t half = 0;
+  for (size_t s = 8;; s += 8) {
     size_t bytes = s < (size_t)me->maxBytes ? s : (size_t)me->maxBytes;
     size_t nl = (bytes / 8 + 14) / 15;
     int shape = me->twoMin > 0 && bytes >= (size_t)me->twoMin;
     int nb = vsOneShotNBlocks(bytes, shape, (int)me->blocks, (int)me->maxBlocks);
     size_t per = shape ? ((nl + n - 1) / n + nb - 1) / nb : (nl + nb - 1) / nb;
-    if (per > maxLines) maxLines = per;
+    size_t need = (size_t)nb * 2 * srcMul * per * 128;
+    if (need > half) half = need;
     if (bytes == (size_t)me->maxBytes) break;
   }
-  const size_t region = (maxLines * 128 + 4095) / 4096 * 4096;
+  half = (half + 4095) / 4096 * 4096;
   std::vector<struct ncclVramshareOneShotVk*> vks(n, nullptr);
   std::vector<char*> mineq(n, nullptr);
   std::string vkWhy;
   if (me->on && me->kind == 2) {
-    me->size = 4096 + (size_t)me->maxBlocks * 2 * 2 * region;  // one buffer per pair: blocks x parity x step
+    me->size = 4096 + 2 * half;  // one buffer per pair: two halves
     for (int q = 0; q < n && me->on; q++) {
       if (q == rank) continue;
       void* m = nullptr;
@@ -175,7 +178,7 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
       }
     }
   } else if (me->on) {
-    me->size = 4096 + (size_t)me->maxBlocks * 2 * 2 * n * region;  // blocks x parity x step x source
+    me->size = 4096 + 2 * half;  // one buffer per rank: two halves, slots by source inside
     // One reference per rank that may map it through the allocation handle (each releases its own)
     NCCLCHECK(ncclP2pAllocateShareableBuffer(me->size, n - 1, &me->desc, &me->ptr, (rank + 1) % n, comm->memManager,
                                              ncclMemPersist, false));
@@ -226,9 +229,9 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   os->nRanks = n;
   os->nargs.rank = rank;
   os->nargs.nRanks = n;
-  os->nargs.region = region;
+  os->nargs.half = half;
+  os->nargs.srcMul = srcMul;
   if (me->kind == 2) {
-    os->nargs.stride = region;
     for (int q = 0; q < n; q++) {
       if (q == rank) continue;
       os->vks[q] = vks[q];
@@ -238,7 +241,6 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
     }
   }
   if (me->kind == 1) {
-    os->nargs.stride = (size_t)n * region;
     os->nargs.cnt = (unsigned long long*)((char*)me->ptr + 512);
     os->mine = (char*)me->ptr;
     for (int q = 0; q < n; q++) {
@@ -265,11 +267,11 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
         NCCLCHECK(ncclP2pImportShareableBuffer(comm, q, pe->size, &pe->desc, &peerPtr, pe->ptr, ncclMemPersist));
       }
       os->peers[q] = (char*)peerPtr;
-      os->nargs.dst[q] = (char*)peerPtr + 4096 + (size_t)rank * region;
-      os->nargs.src[q] = os->mine + 4096 + (size_t)q * region;
+      os->nargs.dst[q] = (char*)peerPtr + 4096;  // the slot inside: rank's, by the call's size (device file)
+      os->nargs.src[q] = os->mine + 4096;
     }
   }
-  os->region = region;
+  os->region = half;
   os->minBytes = me->minBytes;
   os->maxBytes = me->maxBytes;
   os->maxBlocks = (int)me->maxBlocks;
@@ -280,10 +282,10 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   comm->vramshareOneShotN = os;
   if (rank == 0)
     INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: one-shot all-reduce for %d ranks over %s from %zu to %zu bytes, "
-         "LL128 lines, %s (%s, %d threads, %zu KiB per block region; NCCL_VRAMSHARE_ONESHOTN=0: off)", n,
+         "LL128 lines, %s (%s, %d threads, %zu KiB per parity; NCCL_VRAMSHARE_ONESHOTN=0: off)", n,
          os->kind == 2 ? "VRAMShare's direct mapping" : "CUDA P2P", os->minBytes,
          os->maxBytes, os->twoMin ? "two steps from NCCL_VRAMSHARE_ONESHOTN_TWO_MIN" : "one step",
-         os->blocks ? "fixed blocks" : "blocks by size", os->nThreads, region / 1024);
+         os->blocks ? "fixed blocks" : "blocks by size", os->nThreads, half / 1024);
   return ncclSuccess;
 }
 
