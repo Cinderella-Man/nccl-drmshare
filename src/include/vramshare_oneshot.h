@@ -34,6 +34,14 @@ ncclResult_t ncclVramshareOneShotFree(struct ncclComm* comm);
 // Whether a call qualifies depends only on what both ranks pass alike (count, data type, operation).
 ncclResult_t ncclVramshareOneShotTry(struct ncclComm* comm, struct ncclInfo* info, int* done);
 
+// NCCL runs one communicator's kernels in order even across user streams. The one-shot launches on the caller's stream
+// right away, so it keeps that order itself: OrderBegin before a launch (a launch on another stream than the previous
+// one first waits for it), OrderEnd after it (records the event). Inside a graph capture both become external event
+// nodes, so every replay waits for the last launch before it and records the event itself; once a call was captured,
+// every live launch waits.
+ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int* capturing);
+ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int capturing);
+
 cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, int ty, int shape, char* mine,
                                        char* peer, size_t region, int nBlocks, int nThreads, cudaStream_t stream);
 

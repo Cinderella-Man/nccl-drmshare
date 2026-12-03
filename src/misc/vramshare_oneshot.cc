@@ -48,8 +48,43 @@ static int vsOneShotBlocks(size_t bytes, int shape, int fixed, int maxBlocks) {
   return nb > maxBlocks ? maxBlocks : nb;
 }
 
+// The order of the one-shot's kernels across user streams (vramshare_oneshot.h). Found 2026-12-03 with streamtest on two
+// RTX 3090s: called on two streams that do not wait on each other, two one-shot calls ran at once on one card (they
+// share its staging and call counters): 35,676 wrong elements in 3,000 calls, or a hang.
+ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int* capturing) {
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  CUDACHECK(cudaStreamIsCapturing(s, &cs));
+  *capturing = cs != cudaStreamCaptureStatusNone;
+  if (comm->vramshareOrderEvent == nullptr) return ncclSuccess;
+  if (*capturing) {
+    CUDACHECK(cudaStreamWaitEvent(s, comm->vramshareOrderEvent, cudaEventWaitExternal));
+  } else if (comm->vramshareOrderGraphs || comm->vramshareOrderLast == 2 ||
+             (comm->vramshareOrderLast == 1 && comm->vramshareOrderStream != s)) {
+    CUDACHECK(cudaStreamWaitEvent(s, comm->vramshareOrderEvent, 0));
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int capturing) {
+  if (comm->vramshareOrderEvent == nullptr) return ncclSuccess;
+  if (capturing) {
+    CUDACHECK(cudaEventRecordWithFlags(comm->vramshareOrderEvent, s, cudaEventRecordExternal));
+    comm->vramshareOrderLast = 2;
+    comm->vramshareOrderGraphs = 1;
+  } else {
+    CUDACHECK(cudaEventRecord(comm->vramshareOrderEvent, s));
+    comm->vramshareOrderLast = 1;
+    comm->vramshareOrderStream = s;
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
   comm->vramshareOneShot = nullptr;
+  comm->vramshareOrderEvent = nullptr;
+  comm->vramshareOrderStream = nullptr;
+  comm->vramshareOrderLast = 0;
+  comm->vramshareOrderGraphs = 0;
   if (comm->nRanks != 2) return ncclSuccess;
   int other = 1 - comm->rank;
   struct vsOneShotExchange ex[2];
@@ -141,6 +176,7 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
   os->readMin = me->readMin;
   os->samePid = samePid;
   comm->vramshareOneShot = os;
+  CUDACHECK(cudaEventCreateWithFlags(&comm->vramshareOrderEvent, cudaEventDisableTiming));  // at setup, never in a capture
   if (comm->rank == 0)
     INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: one-shot all-reduce over CUDA P2P from %zu to %zu bytes, %s (%s, %d "
          "threads, %zu KiB per block region; NCCL_VRAMSHARE_ONESHOT=0: off)", os->minBytes, os->maxBytes,
@@ -151,7 +187,7 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
 
 ncclResult_t ncclVramshareOneShotFree(struct ncclComm* comm) {
   struct ncclVramshareOneShot* os = comm->vramshareOneShot;
-  if (os == nullptr) return ncclSuccess;
+  if (os == nullptr) return ncclSuccess;  // the order event exists only beside the one-shot
   comm->vramshareOneShot = nullptr;
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
@@ -165,6 +201,8 @@ ncclResult_t ncclVramshareOneShotFree(struct ncclComm* comm) {
     CUDACHECK(cudaIpcCloseMemHandle(os->peer));
   }
   NCCLCHECK(ncclCudaFree(os->mine, comm->memManager));
+  if (comm->vramshareOrderEvent) CUDACHECK(cudaEventDestroy(comm->vramshareOrderEvent));
+  comm->vramshareOrderEvent = nullptr;
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
   free(os);
   return ncclSuccess;
@@ -183,8 +221,11 @@ ncclResult_t ncclVramshareOneShotTry(struct ncclComm* comm, struct ncclInfo* inf
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
+  int capturing = 0;
+  NCCLCHECK(ncclVramshareOrderBegin(comm, info->stream, &capturing));
   cudaError_t err = ncclVramshareOneShotLaunch(info->recvbuff, info->sendbuff, info->count, ty, shape, os->mine,
                                                os->peer, os->region, nb, os->nThreads, info->stream);
+  if (err == cudaSuccess) NCCLCHECK(ncclVramshareOrderEnd(comm, info->stream, capturing));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
   if (err != cudaSuccess) {
     WARN("VRAMShare fork: one-shot all-reduce launch failed: %s", cudaGetErrorString(err));
