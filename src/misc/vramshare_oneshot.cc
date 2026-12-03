@@ -126,8 +126,7 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   me->on = off == nullptr;
   me->minBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_MIN", 8);
   // Measured on RTX 3090s: two ranks gain to 128 KiB (release .3's two-rank one-shot, which keeps the sizes above, was
-  // 12 % slower there); three ranks: the one-step shape to 48 KiB, the two-step shape from 12 KiB to 128 KiB+
-  // three ranks: one step to 12 KiB, then two steps to 128 KiB (NCCL's ring level at 256 KiB)
+  // 12 % slower there); three ranks: one step to 12 KiB, then two steps to 128 KiB (NCCL's ring level at 192-256 KiB)
   me->maxBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_MAX", 131072);
   me->twoMin = n >= 3 ? vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_TWO_MIN", 12288) : 0;
   me->blocks = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_BLOCKS", 0);
@@ -232,36 +231,36 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
     }
   }
   if (me->kind == 1) {
-  os->nargs.stride = (size_t)n * region;
-  os->nargs.cnt = (unsigned long long*)((char*)me->ptr + 512);
-  os->mine = (char*)me->ptr;
-  for (int q = 0; q < n; q++) {
-    if (q == rank) continue;
-    struct vsOneShotNExchange* pe = &ex[q];
-    void* peerPtr = nullptr;
-    const int samePid = pe->hostHash == me->hostHash && pe->pidHash == me->pidHash;
-    if (samePid) {
-      if (ncclCuMemEnable()) {
-        NCCLCHECK(ncclCuMemAllocAddr(&peerPtr, &pe->desc.memHandle, pe->size));
-        CUCHECK(cuMemRelease(pe->desc.memHandle));
-      } else {
-        cudaError_t peerErr = cudaDeviceEnablePeerAccess(comm->peerInfo[q].cudaDev, 0);
-        if (peerErr == cudaErrorPeerAccessAlreadyEnabled) {
-          (void)cudaGetLastError();
-        } else if (peerErr != cudaSuccess) {
-          WARN("VRAMShare fork: one-shot all-reduce: peer access failed: %s", cudaGetErrorString(peerErr));
-          return ncclUnhandledCudaError;
+    os->nargs.stride = (size_t)n * region;
+    os->nargs.cnt = (unsigned long long*)((char*)me->ptr + 512);
+    os->mine = (char*)me->ptr;
+    for (int q = 0; q < n; q++) {
+      if (q == rank) continue;
+      struct vsOneShotNExchange* pe = &ex[q];
+      void* peerPtr = nullptr;
+      const int samePid = pe->hostHash == me->hostHash && pe->pidHash == me->pidHash;
+      if (samePid) {
+        if (ncclCuMemEnable()) {
+          NCCLCHECK(ncclCuMemAllocAddr(&peerPtr, &pe->desc.memHandle, pe->size));
+          CUCHECK(cuMemRelease(pe->desc.memHandle));
+        } else {
+          cudaError_t peerErr = cudaDeviceEnablePeerAccess(comm->peerInfo[q].cudaDev, 0);
+          if (peerErr == cudaErrorPeerAccessAlreadyEnabled) {
+            (void)cudaGetLastError();
+          } else if (peerErr != cudaSuccess) {
+            WARN("VRAMShare fork: one-shot all-reduce: peer access failed: %s", cudaGetErrorString(peerErr));
+            return ncclUnhandledCudaError;
+          }
+          peerPtr = pe->ptr;
         }
-        peerPtr = pe->ptr;
+        os->samePidMask |= 1u << q;
+      } else {
+        NCCLCHECK(ncclP2pImportShareableBuffer(comm, q, pe->size, &pe->desc, &peerPtr, pe->ptr, ncclMemPersist));
       }
-      os->samePidMask |= 1u << q;
-    } else {
-      NCCLCHECK(ncclP2pImportShareableBuffer(comm, q, pe->size, &pe->desc, &peerPtr, pe->ptr, ncclMemPersist));
+      os->peers[q] = (char*)peerPtr;
+      os->nargs.dst[q] = (char*)peerPtr + 4096 + (size_t)rank * region;
+      os->nargs.src[q] = os->mine + 4096 + (size_t)q * region;
     }
-    os->peers[q] = (char*)peerPtr;
-    os->nargs.dst[q] = (char*)peerPtr + 4096 + (size_t)rank * region;
-    os->nargs.src[q] = os->mine + 4096 + (size_t)q * region;
-  }
   }
   os->region = region;
   os->minBytes = me->minBytes;
