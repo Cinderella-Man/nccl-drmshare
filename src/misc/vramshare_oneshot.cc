@@ -24,8 +24,9 @@
  * Two or more ranks (v4): over CUDA P2P where the fork allows LL128 on PCIe (ncclVramshareLl128Pcie: every GPU sm_86,
  * an AMD host by default, every pair over CUDA P2P, VRAMShare's transport off), each rank allocates one buffer, every
  * other rank maps it, and sum all-reduces of f32, bf16 and f16 whose bytes are a multiple of 8, from
- * NCCL_VRAMSHARE_ONESHOTN_MIN to _MAX bytes (default 8 B to 128 KiB), take the LL128 one-shot (device file) before the
- * two-rank one-shot below; three or more ranks switch to its two-step shape from NCCL_VRAMSHARE_ONESHOTN_TWO_MIN (12 KiB).
+ * NCCL_VRAMSHARE_ONESHOTN_MIN to _MAX bytes (default 8 B to 384 KiB, 192 KiB for a pair that reads), take the LL128
+ * one-shot (device file) before the two-rank one-shot below; three or more ranks switch to its two-step shape from
+ * NCCL_VRAMSHARE_ONESHOTN_TWO_MIN (12 KiB).
  * Over VRAMShare's direct lane too (every pair direct, AMD host, sm_86 by default): one buffer per pair, shared as a
  * dma-buf through VRAMShare as the two-rank one-shot's kind 2 does.
  * Measured standalone on three RTX 3090s (Ryzen 9 5900X, X570, one card behind the chipset): 4-8 KiB 32-39 % faster
@@ -125,9 +126,15 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   }
   me->on = off == nullptr;
   me->minBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_MIN", 8);
-  // Measured on RTX 3090s: two ranks gain to 128 KiB (release .3's two-rank one-shot, which keeps the sizes above, was
-  // 12 % slower there); three ranks: one step to 12 KiB, then two steps to 128 KiB (NCCL's ring level at 192-256 KiB)
-  me->maxBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_MAX", 131072);
+  // The upper limit, measured on three RTX 3090s (tune-v4, 2026-12-03): 384 KiB (three cards -3 to -16 % at 160-384 KiB
+  // over CUDA P2P, -14 to -43 % on VRAMShare's direct lane; pairs that write and the direct lane's pairs -4 to -14 %),
+  // but 192 KiB for a pair that reads over CUDA P2P (release .3's read one-shot is faster from 384 KiB).
+  long defMax = 393216;
+  if (n == 2 && me->kind == 1) {  // reads decided as the two-rank one-shot decides them
+    const long readEnv = vsOneShotSetting("NCCL_P2P_READ_ENABLE", -2);
+    if (readEnv != -2 ? readEnv != 0 : ncclTopoVramshareP2pRead(comm, 0, 1)) defMax = 196608;
+  }
+  me->maxBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_MAX", defMax);
   me->twoMin = n >= 3 ? vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_TWO_MIN", 12288) : 0;
   me->blocks = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_BLOCKS", 0);
   me->maxBlocks = 8;
