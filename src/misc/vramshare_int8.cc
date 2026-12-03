@@ -85,9 +85,11 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   // On by default: free in time, and the error 2.6x smaller (KL divergence of llama.cpp's tokens -42 % at 8 bits).
   mine->rot = vsI8Setting("NCCL_VRAMSHARE_INT8_ROTATE", 1) != 0;
   mine->inl = vsI8Setting("NCCL_VRAMSHARE_INT8_INLINE", 0) != 0;
-  // 1: reads over CUDA P2P; 2 also on VRAMShare's direct lane (experiment: whether its mapping reads well).
-  const long rd = vsI8Setting("NCCL_VRAMSHARE_INT8_READ", 0);
-  mine->pull = (rd == 1 && kind == 1) || rd == 2;
+  // Unset: read where the fork's per-communicator rule reads over CUDA P2P (graph/paths.cc: AMD CPU, every pair on
+  // the CPU's lanes at x8 Gen4 or better, sm_86; two RTX 3090s there: 11.2 GB/s each way reading against 8.3
+  // writing). 0: push. 1: read over CUDA P2P. 2: also on VRAMShare's direct lane (experiment).
+  const long rd = vsI8Setting("NCCL_VRAMSHARE_INT8_READ", -1);
+  mine->pull = rd < 0 ? (kind == 1 && ncclTopoVramshareP2pRead(comm, 0, 1)) : (rd == 1 && kind == 1) || rd == 2;
   mine->hostHash = comm->peerInfo[me].hostHash;
   mine->pidHash = comm->peerInfo[me].pidHash;
   if (mine->on && kind == 2) {
@@ -142,7 +144,8 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->args.n = n;
   s->args.cap = (size_t)mine->cap;
   s->args.skip = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_SKIP", 0) & 7;
-  s->args.order = vsI8Setting("NCCL_VRAMSHARE_INT8_ORDER", 0) != 0;
+  // Each block one contiguous stretch by default: three RTX 3090s 11 % faster (16 MiB), two the same.
+  s->args.order = vsI8Setting("NCCL_VRAMSHARE_INT8_ORDER", 1) != 0;
   s->args.inl = (int)mine->inl;
   s->args.pull = (int)mine->pull;
   if (s->args.skip)
@@ -183,7 +186,10 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->rot = (int)mine->rot;
   int sms = 0;
   CUDACHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, comm->cudaDev));
-  s->nBlocks = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_BLOCKS", sms < 64 ? sms : 64);
+  // Measured on RTX 3090s (16 MiB): reading 16 blocks (64: 30 % slower), two ranks pushing over CUDA P2P 32 (8 %
+  // faster than 64), three 64; the direct lane was measured at 64.
+  const int defBlocks = s->args.pull ? 16 : (n == 2 && kind == 1) ? 32 : 64;
+  s->nBlocks = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_BLOCKS", sms < defBlocks ? sms : defBlocks);
   if (s->nBlocks > sms) s->nBlocks = sms;  // every block resident (the kernel waits across ranks)
   if (s->nBlocks < 1) s->nBlocks = 1;
   comm->vramshareInt8 = s;
