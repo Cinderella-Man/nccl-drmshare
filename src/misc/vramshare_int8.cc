@@ -189,9 +189,10 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->rot = (int)mine->rot;
   int sms = 0;
   CUDACHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, comm->cudaDev));
-  // Measured on RTX 3090s (16 MiB): reading 16 blocks (64: 30 % slower), two ranks pushing over CUDA P2P 32 (8 %
-  // faster than 64), three 64; the direct lane was measured at 64.
-  const int defBlocks = s->args.pull ? 16 : (n == 2 && kind == 1) ? 32 : 64;
+  // Measured on RTX 3090s: reading 16 blocks (64: 30 % slower at 16 MiB); pushing over CUDA P2P 32 (two ranks: 8 %
+  // faster than 64 at 16 MiB; three: llama.cpp's prompts +5.0 % at 8 bits and +4.2 % at 6 bits against 64, with order
+  // 2); the direct lane was measured at 64.
+  const int defBlocks = s->args.pull ? 16 : kind == 1 ? 32 : 64;
   s->nBlocks = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_BLOCKS", sms < defBlocks ? sms : defBlocks);
   if (s->nBlocks > sms) s->nBlocks = sms;  // every block resident (the kernel waits across ranks)
   if (s->nBlocks < 1) s->nBlocks = 1;
