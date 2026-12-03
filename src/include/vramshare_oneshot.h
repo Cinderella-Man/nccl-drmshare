@@ -32,6 +32,7 @@ struct ncclVramshareOneShot {
   // The LL128 one-shot (v4, comm->vramshareOneShotN): nRanks >= 2, every rank's buffer in nargs.buf; 0 in the two-rank one
   int nRanks;
   unsigned samePidMask;  // bit q: rank q's buffer was mapped in this process through its allocation handle
+  size_t twoMin;         // three or more ranks: calls from twoMin bytes take the two-step shape (0: never)
   struct VsOneShotNArgs nargs;
 };
 
@@ -58,8 +59,9 @@ void ncclVramshareOneShotVkFree(struct ncclVramshareOneShotVk* vk);
 cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, int ty, int shape, char* mine,
                                        char* peer, size_t region, int nBlocks, int nThreads, cudaStream_t stream);
 
-// Three or more ranks: the LL128 one-shot (device/vramshare_oneshot.cu); count's bytes a multiple of 8.
-cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, const struct VsOneShotNArgs* args,
+// The LL128 one-shot (device/vramshare_oneshot.cu), shape 0 one step, 1 two steps (three or more ranks); count's bytes a
+// multiple of 8.
+cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, int shape, const struct VsOneShotNArgs* args,
                                         int nBlocks, int nThreads, cudaStream_t stream);
 
 #endif

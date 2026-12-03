@@ -161,11 +161,18 @@ cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, 
  * took 4-48 KiB all-reduces 18-39 % below NCCL's ring (20 KiB: 12.2 against 15.2 us); the same shape with a fence and
  * a flag word only tied NCCL (runs.md L3).
  *
+ * The two-step shape (from NCCL_VRAMSHARE_ONESHOTN_TWO_MIN, three or more ranks): the lines split into nRanks chunks,
+ * rank q owns chunk q. Each rank sends chunk q of its input to rank q; the owner adds the nRanks inputs in rank order,
+ * line by line, writes the sum and sends it on to every other rank, which takes each other chunk from its owner. Per
+ * card 2(n-1)/n of the data goes out (the ring's amount; the one-step shape sends n-1 times the data) in two hops (the
+ * ring: 2(n-1)). Standalone on three RTX 3090s: 20 KiB 10.3 against NCCL's 15.2 us, 32-48 KiB -38 %, 128 KiB -16 %.
+ *
  * Layout of each rank's buffer: bytes 512-1023 this rank's per-block call counters (64-bit, so a line's flag never
- * repeats), from 4096 one region per block, parity and source rank: 4096 + ((b * 2 + p) * nRanks + s) * region. Block b
- * of every rank takes the same lines (the split depends only on the count), writes them into slot `rank` of block b's
- * region in every other rank's buffer, and reads slot s of its own. A region is written again only two calls of that
- * block later, after its readers have sent the call in between, i.e. after their kernel of the earlier call ended.
+ * repeats), from 4096 one region per block, parity, step and source rank: 4096 + (((b * 2 + p) * 2 + step) * nRanks +
+ * s) * region (the one-step shape uses step 0). Block b of every rank takes the same lines (the split depends only on
+ * the count), writes them into slot `rank` of block b's regions in the other ranks' buffers, and reads slot s of its
+ * own. A region is written again only two calls of that block later (both shapes count on the same counters), after
+ * its readers have sent the call in between, i.e. after their kernel of the earlier call ended.
  *************************************************************************/
 namespace {
 
@@ -225,7 +232,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
   const size_t nl = (nw + 14) / 15, per = (nl + nb - 1) / nb;
   const size_t L0 = min(nl, (size_t)b * per), L1 = min(nl, L0 + per);
   const size_t k0 = j < 7 ? 2 * j : 14;  // lane j of a line carries data words 2j, 2j+1, or word 14 and the flag
-  const size_t base = 4096 + (size_t)(b * 2 + (int)(e & 1)) * nr * a.region;
+  const size_t base = 4096 + (size_t)((b * 2 + (int)(e & 1)) * 2) * nr * a.region;  // step 0's slots
   // Send: this block's lines, 4 per warp and step, into slot `rank` of every other rank's region
   for (size_t L = L0 + (size_t)w * 4 + sub; L - sub < L1; L += (size_t)nwarp * 4) {
     if (L >= L1) continue;
@@ -265,18 +272,107 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
   if (t == 0) cnt[b] = e;
 }
 
+
+template <int TY, bool AL>
+__global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* out, size_t nw, VsOneShotNArgs a) {
+  const int b = blockIdx.x, nb = gridDim.x, t = threadIdx.x, nt = blockDim.x;
+  const int lane = t & 31, w = t >> 5, nwarp = nt >> 5, j = lane & 7, sub = lane >> 3;
+  const int rank = a.rank, nr = a.nRanks;
+  char* mine = a.buf[rank];
+  unsigned long long* cnt = reinterpret_cast<unsigned long long*>(mine + 512);
+  __shared__ unsigned long long sEpoch;
+  if (t == 0) sEpoch = cnt[b] + 1;
+  __syncthreads();
+  const uint64_t e = sEpoch;
+  const size_t nl = (nw + 14) / 15, C = (nl + nr - 1) / nr, per = (C + nb - 1) / nb;
+  const size_t k0 = j < 7 ? 2 * j : 14;
+  const size_t base0 = 4096 + (size_t)((b * 2 + (int)(e & 1)) * 2) * nr * a.region, base1 = base0 + (size_t)nr * a.region;
+  // block b's lines of chunk q: [a0, a1)
+  auto range = [&](int q, size_t& a0, size_t& a1) {
+    const size_t c0 = min(nl, (size_t)q * C), c1 = min(nl, c0 + C);
+    a0 = min(c1, c0 + (size_t)b * per);
+    a1 = min(c1, a0 + per);
+  };
+  size_t A0, A1;
+  // Step 1: chunk q of the input to its owner q (slot `rank` of step 0)
+  for (int q = 0; q < nr; q++) {
+    if (q == rank) continue;
+    range(q, A0, A1);
+    for (size_t L = A0 + (size_t)w * 4 + sub; L - sub < A1; L += (size_t)nwarp * 4) {
+      if (L >= A1) continue;
+      const size_t i0 = L * 15 + k0;
+      const uint64_t x = i0 < nw ? vsLdw<AL>(in, i0) : 0;
+      const uint64_t y = j < 7 ? (i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0) : e;
+      vsSt128(a.buf[q] + base0 + (size_t)rank * a.region + (L - A0) * 128 + j * 16, x, y);
+    }
+  }
+  // This rank's chunk: add the inputs in rank order, write the sum, send it on (slot `rank` of step 1)
+  range(rank, A0, A1);
+  for (size_t L = A0 + (size_t)w * 4 + sub; L - sub < A1; L += (size_t)nwarp * 4) {
+    const bool ok = L < A1;
+    const size_t i0 = L * 15 + k0;
+    uint64_t wa[VS_ONESHOT_MAXRANKS], wc[VS_ONESHOT_MAXRANKS];
+    for (int q = 0; q < nr; q++) {
+      if (q == rank) {
+        wa[q] = ok && i0 < nw ? vsLdw<AL>(in, i0) : 0;
+        wc[q] = ok && j < 7 && i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0;
+      } else {
+        const char* src = mine + base0 + (size_t)q * a.region + (L - A0) * 128 + j * 16;
+        uint64_t x = 0, y = e;
+        if (ok) vsLd128(src, x, y);
+        while (__any_sync(0xffffffffu, j == 7 && y != e)) {
+          if (ok) vsLd128(src, x, y);
+        }
+        wa[q] = x;
+        wc[q] = y;
+      }
+    }
+    if (ok) {
+      const uint64_t sa = vsSumWords<TY>(wa, nr), sc = j < 7 ? vsSumWords<TY>(wc, nr) : e;
+      if (i0 < nw) vsStw<AL>(out, i0, sa);
+      if (j < 7 && i0 + 1 < nw) vsStw<AL>(out, i0 + 1, sc);
+      const size_t off = base1 + (size_t)rank * a.region + (L - A0) * 128 + j * 16;
+      for (int q = 0; q < nr; q++)
+        if (q != rank) vsSt128(a.buf[q] + off, sa, sc);
+    }
+  }
+  // Step 2: the other chunks' sums from their owners
+  for (int q = 0; q < nr; q++) {
+    if (q == rank) continue;
+    range(q, A0, A1);
+    for (size_t L = A0 + (size_t)w * 4 + sub; L - sub < A1; L += (size_t)nwarp * 4) {
+      const bool ok = L < A1;
+      const size_t i0 = L * 15 + k0;
+      const char* src = mine + base1 + (size_t)q * a.region + (L - A0) * 128 + j * 16;
+      uint64_t x = 0, y = e;
+      if (ok) vsLd128(src, x, y);
+      while (__any_sync(0xffffffffu, j == 7 && y != e)) {
+        if (ok) vsLd128(src, x, y);
+      }
+      if (ok) {
+        if (i0 < nw) vsStw<AL>(out, i0, x);
+        if (j < 7 && i0 + 1 < nw) vsStw<AL>(out, i0 + 1, y);
+      }
+    }
+  }
+  __syncthreads();
+  if (t == 0) cnt[b] = e;
+}
+
 }  // namespace
 
-cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, const VsOneShotNArgs* args,
+cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, int shape, const VsOneShotNArgs* args,
                                         int nBlocks, int nThreads, cudaStream_t stream) {
   const int al = ((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 7) == 0;
-  static const void* const fns[2][3] = {
-    {(const void*)&vsOneShotLL128N<0, false>, (const void*)&vsOneShotLL128N<1, false>, (const void*)&vsOneShotLL128N<2, false>},
-    {(const void*)&vsOneShotLL128N<0, true>, (const void*)&vsOneShotLL128N<1, true>, (const void*)&vsOneShotLL128N<2, true>}};
+  static const void* const fns[2][2][3] = {
+    {{(const void*)&vsOneShotLL128N<0, false>, (const void*)&vsOneShotLL128N<1, false>, (const void*)&vsOneShotLL128N<2, false>},
+     {(const void*)&vsOneShotLL128N<0, true>, (const void*)&vsOneShotLL128N<1, true>, (const void*)&vsOneShotLL128N<2, true>}},
+    {{(const void*)&vsOneShotLL128N2<0, false>, (const void*)&vsOneShotLL128N2<1, false>, (const void*)&vsOneShotLL128N2<2, false>},
+     {(const void*)&vsOneShotLL128N2<0, true>, (const void*)&vsOneShotLL128N2<1, true>, (const void*)&vsOneShotLL128N2<2, true>}}};
   const char* inC = static_cast<const char*>(in);
   char* outC = static_cast<char*>(out);
   size_t nw = count * (ty == 0 ? 4 : 2) / 8;  // the caller passes only counts whose bytes are a multiple of 8
   VsOneShotNArgs a = *args;
   void* kargs[] = {(void*)&inC, (void*)&outC, (void*)&nw, (void*)&a};
-  return cudaLaunchKernel(fns[al][ty], dim3(nBlocks), dim3(nThreads), kargs, 0, stream);
+  return cudaLaunchKernel(fns[shape ? 1 : 0][al][ty], dim3(nBlocks), dim3(nThreads), kargs, 0, stream);
 }
