@@ -11,8 +11,9 @@
  *   gather  after every owner's second flag: their stretches decoded into the output
  * Options: NCCL_VRAMSHARE_INT8_BITS 6 or 4 packs fewer bits per value (same blocks and scales);
  * NCCL_VRAMSHARE_INT8_ROTATE (1, the default; 0 off) rotates each 32-value block (signs + Walsh-Hadamard) before
- * coding, so an outlier no longer sets its block's scale (vsRotate); NCCL_VRAMSHARE_INT8_ORDER=1 gives
- * each block one contiguous stretch to write instead of dealing units to warps across the grid;
+ * coding, so an outlier no longer sets its block's scale (vsRotate); NCCL_VRAMSHARE_INT8_ORDER: 2 (the default) gives
+ * each block a piece of every destination in the push, 1 each block one contiguous stretch, 0 deals units to warps
+ * across the grid;
  * NCCL_VRAMSHARE_INT8_INLINE=1 stores each unit's scales right
  * after its data (vsRec); NCCL_VRAMSHARE_INT8_READ=1 (CUDA P2P; 2: also the direct lane) pulls instead of pushing: each rank codes into
  * its own memory, owners read the others' parts across the link and keep their sums, every rank reads the sums it

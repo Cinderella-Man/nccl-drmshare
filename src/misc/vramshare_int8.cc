@@ -144,11 +144,11 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   s->args.n = n;
   s->args.cap = (size_t)mine->cap;
   s->args.skip = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_SKIP", 0) & 7;
-  // Order 1 (each block one contiguous stretch) is bimodal on three RTX 3090s at 64 blocks (bf16 16 MiB 1.93 or 2.30
-  // ms by start, f32 11 % slower on average than order 0's steady 1.12) and pays only with few blocks: with llama.cpp's
-  // token-chunk overlap, 16 blocks and order 1 gave prompts +3.1 % (order 0 +1.3 %). Order 0 by default.
-  s->args.order = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_ORDER", 0);  // 0, 1, or 2 (each block a piece of every owner)
-  if (s->args.order < 0 || s->args.order > 2) s->args.order = 0;
+  // Order 2 by default (pushes: each block a piece of every other owner's stretch, alternating): three RTX 3090s,
+  // ten starts, 16 MiB: bf16 1.975 ms every start, f32 1.023 (order 0: 2.233 / 1.119; order 1 bimodal: 1.93 or 2.28,
+  // 0.99 or 1.28); llama.cpp's prompts level without its token-chunk overlap, +1.9 % with it (16 blocks).
+  s->args.order = (int)vsI8Setting("NCCL_VRAMSHARE_INT8_ORDER", 2);  // 0, 1, or 2
+  if (s->args.order < 0 || s->args.order > 2) s->args.order = 2;
   s->args.inl = (int)mine->inl;
   s->args.pull = (int)mine->pull;
   if (s->args.skip)
