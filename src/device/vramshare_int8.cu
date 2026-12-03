@@ -216,6 +216,35 @@ template <> __device__ __forceinline__ void vsStore16<__half>(__half* p, const f
     reinterpret_cast<uint4*>(p)[k] = u;
   }
 }
+// The last unit may be partial (count not a multiple of 1024): loads past count read zeros, stores past it are
+// dropped; element by element there, with the vector path's rounding (round to nearest), so every card stays identical.
+template <typename T> __device__ __forceinline__ float vsToF(T x);
+template <> __device__ __forceinline__ float vsToF<float>(float x) { return x; }
+template <> __device__ __forceinline__ float vsToF<__nv_bfloat16>(__nv_bfloat16 x) { return __bfloat162float(x); }
+template <> __device__ __forceinline__ float vsToF<__half>(__half x) { return __half2float(x); }
+template <typename T> __device__ __forceinline__ T vsFromF(float x);
+template <> __device__ __forceinline__ float vsFromF<float>(float x) { return x; }
+template <> __device__ __forceinline__ __nv_bfloat16 vsFromF<__nv_bfloat16>(float x) { return __float2bfloat16_rn(x); }
+template <> __device__ __forceinline__ __half vsFromF<__half>(float x) { return __float2half_rn(x); }
+template <typename T>
+__device__ __forceinline__ void vsLoad16g(const T* p, long long i, long long count, float v[16]) {
+  if (i + 16 <= count) {
+    vsLoad16<T>(p + i, v);
+    return;
+  }
+#pragma unroll
+  for (int k = 0; k < 16; k++) v[k] = i + k < count ? vsToF<T>(p[i + k]) : 0.f;
+}
+template <typename T>
+__device__ __forceinline__ void vsStore16g(T* p, long long i, long long count, const float v[16]) {
+  if (i + 16 <= count) {
+    vsStore16<T>(p + i, v);
+    return;
+  }
+#pragma unroll
+  for (int k = 0; k < 16; k++)
+    if (i + k < count) p[i + k] = vsFromF<T>(v[k]);
+}
 // 32 values (this lane's block) -> two 16-byte runs of int8 and one scale.
 __device__ __forceinline__ void vsEnc32(const float v[32], uint4& q0, uint4& q1, __half& sc) {
   float m = 0.f;
@@ -338,7 +367,8 @@ template <int BITS> __device__ __forceinline__ void vsGetB(const int8_t* unit, i
 }
 
 template <typename T, int BITS, bool ROT>
-__global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, long long nu, vsInt8Args a) {
+__global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, long long nu, long long count,
+                                                           vsInt8Args a) {
   constexpr int UB = VSI8_UNIT * BITS / 8;  // bytes per unit
   unsigned* ctl = vsCtl(a.buf[a.me]);
   const unsigned e = *reinterpret_cast<volatile unsigned*>(ctl + VSI8_CTR) + 1;
@@ -368,8 +398,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     const long long u = j < mb ? j : j + mn;
     const int o = vsOwner(a, u);
     float v[32];
-    vsLoad16<T>(in + u * VSI8_UNIT + o0, v);
-    vsLoad16<T>(in + u * VSI8_UNIT + o1, v + 16);
+    vsLoad16g<T>(in, u * VSI8_UNIT + o0, count, v);
+    vsLoad16g<T>(in, u * VSI8_UNIT + o1, count, v + 16);
     if constexpr (ROT) vsRotate(v);
     uint4 q0, q1;
     __half sc;
@@ -391,8 +421,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   for (long long j = j0; j < j1; j += js) {
     const long long u = mb + j;
     float s[32];
-    vsLoad16<T>(in + u * VSI8_UNIT + o0, s);
-    vsLoad16<T>(in + u * VSI8_UNIT + o1, s + 16);
+    vsLoad16g<T>(in, u * VSI8_UNIT + o0, count, s);
+    vsLoad16g<T>(in, u * VSI8_UNIT + o1, count, s + 16);
     if constexpr (ROT) vsRotate(s);
     for (int src = 0; src < n; src++) {
       if (src == me) continue;
@@ -409,8 +439,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     vsEncB<BITS>(s, q0, q1, sc);
     float r[32];
     vsDecOut<BITS, ROT>(q0, q1, sc, r);  // what the other ranks will decode
-    vsStore16<T>(out + u * VSI8_UNIT + o0, r);
-    vsStore16<T>(out + u * VSI8_UNIT + o1, r + 16);
+    vsStore16g<T>(out, u * VSI8_UNIT + o0, count, r);
+    vsStore16g<T>(out, u * VSI8_UNIT + o1, count, r + 16);
     if (a.pull) {  // the sum stays here; the others read it
       vsPutB<BITS>(vsSumU<UB>(a, me, u), lane, q0, q1);
       vsSSumU<UB>(a, me, u)[lane] = sc;
@@ -439,13 +469,13 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
     vsGetB<BITS>(vsSumU<UB>(a, h, u), lane, q0, q1);
     float v[32];
     vsDecOut<BITS, ROT>(q0, q1, __ldcg(vsSSumU<UB>(a, h, u) + lane), v);
-    vsStore16<T>(out + u * VSI8_UNIT + o0, v);
-    vsStore16<T>(out + u * VSI8_UNIT + o1, v + 16);
+    vsStore16g<T>(out, u * VSI8_UNIT + o0, count, v);
+    vsStore16g<T>(out, u * VSI8_UNIT + o1, count, v + 16);
   }
   vsLastBlock(ctl + VSI8_CNT + 2, [&]() { *reinterpret_cast<volatile unsigned*>(ctl + VSI8_CTR) = e; });
 }
 
-// ty: 0 f32, 1 bf16, 2 f16; bits 8, 6 or 4; rot 0 or 1. count % VSI8_UNIT == 0.
+// ty: 0 f32, 1 bf16, 2 f16; bits 8, 6 or 4; rot 0 or 1; any count (the last unit may be partial).
 #define VSI8_FNS(R)                                                                                                   \
   {{(const void*)&vsInt8AllReduce<float, 8, R>, (const void*)&vsInt8AllReduce<__nv_bfloat16, 8, R>,                   \
     (const void*)&vsInt8AllReduce<__half, 8, R>},                                                                     \
@@ -457,7 +487,7 @@ cudaError_t ncclVramshareInt8Launch(void* out, const void* in, size_t count, int
                                     const vsInt8Args* a, int nBlocks, cudaStream_t stream) {
   static const void* const fns[2][3][3] = {VSI8_FNS(false), VSI8_FNS(true)};
   const int b = bits == 6 ? 1 : bits == 4 ? 2 : 0;
-  long long nu = (long long)(count / VSI8_UNIT);
-  void* args[] = {(void*)&in, (void*)&out, (void*)&nu, (void*)a};
+  long long nu = (long long)((count + VSI8_UNIT - 1) / VSI8_UNIT), cnt = (long long)count;
+  void* args[] = {(void*)&in, (void*)&out, (void*)&nu, (void*)&cnt, (void*)a};
   return cudaLaunchKernel(fns[rot ? 1 : 0][b][ty], dim3(nBlocks), dim3(VSI8_NT), args, 0, stream);
 }

@@ -8,8 +8,8 @@
  * allocator, the ranks exchange descriptors and settings over the bootstrap and every rank maps every other rank's
  * buffer (in one process through the allocation handle, across processes through NCCL's import), as the P2P
  * transport does for its own buffers. Sum all-reduces of f32, bf16 and f16 of NCCL_VRAMSHARE_INT8_MIN bytes and more
- * (default 1 MiB), with a count that is a multiple of 1024 and at most the staging's size (NCCL_VRAMSHARE_INT8_MAX
- * values, default 16 Mi), then launch the compressed kernel on the caller's stream and never reach NCCL's planner.
+ * (default 1 MiB), with a count (rounded up to units of 1024; the last unit may be partial) at most the staging's size
+ * (NCCL_VRAMSHARE_INT8_MAX values, default 16 Mi), then launch the compressed kernel on the caller's stream and never reach NCCL's planner.
  * Every rank must use the same settings; the setup compares them and leaves the path off on every rank otherwise.
  * Freed at communicator destruction (ncclVramshareInt8Free, from commFree).
  *************************************************************************/
@@ -236,7 +236,7 @@ bool ncclVramshareInt8Qualifies(struct ncclComm* comm, size_t count, ncclDataTyp
   struct ncclVramshareInt8* s = comm ? comm->vramshareInt8 : nullptr;
   if (s == nullptr || op != ncclSum) return false;
   if (datatype != ncclFloat32 && datatype != ncclBfloat16 && datatype != ncclFloat16) return false;
-  return count * ncclTypeSize(datatype) >= s->minBytes && count % 1024 == 0 && count <= s->args.cap;
+  return count * ncclTypeSize(datatype) >= s->minBytes && (count + 1023) / 1024 * 1024 <= s->args.cap;
 }
 
 ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, int* done) {
@@ -247,10 +247,10 @@ ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, 
   if (ty < 0) return ncclSuccess;
   const size_t bytes = info->count * ncclTypeSize(info->datatype);
   // Every rank decides alike: count, type and operation are the same on every rank.
-  if (bytes < s->minBytes || info->count % 1024 != 0 || info->count > s->args.cap) return ncclSuccess;
+  if (bytes < s->minBytes || (info->count + 1023) / 1024 * 1024 > s->args.cap) return ncclSuccess;
   if (((uintptr_t)info->sendbuff | (uintptr_t)info->recvbuff) & 15) return ncclSuccess;
   struct vsInt8Args a = s->args;
-  const long long nu = (long long)(info->count / 1024);
+  const long long nu = (long long)((info->count + 1023) / 1024);  // the last unit may be partial
   for (int r = 0; r <= a.n; r++) a.ownb[r] = nu * r / a.n;
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
