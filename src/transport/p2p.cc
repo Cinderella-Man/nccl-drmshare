@@ -1138,10 +1138,26 @@ static ncclResult_t ipcRegisterBuffer(ncclComm* comm, const void* userbuff, size
                 memcpy(&ipcInfo->ipcDesc.memHandle, &handle, sizeof(CUmemGenericAllocationHandle));
               } else {
                 if (ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+                  // VRAMShare: a failed export or query used to leave the exported fd open and the retained handle
+                  // held, once per call, since the registration is tried again at every call (a process reached
+                  // 1,024 open files in a second; gpu-lab queue 134). Both are released on every path now.
                   ncclIpcFd expFd = NCCL_INVALID_IPC_FD;
-                  CUCHECKGOTO(cuMemExportToShareableHandle(&expFd, handle, ncclCuMemHandleType, 0), ret, fail);
-                  NCCLCHECKGOTO(ncclProxyClientQueryFdBlocking(comm, proxyConn, expFd, &ipcInfo->impFd), ret, fail);
-                  SYSCHECKGOTO(ncclIpcFdClose(expFd), "close", ret, fail);
+                  CUresult expErr = CUPFN(cuMemExportToShareableHandle(&expFd, handle, ncclCuMemHandleType, 0));
+                  if (expErr != CUDA_SUCCESS) {
+                    const char* errStr;
+                    (void)pfn_cuGetErrorString(expErr, &errStr);
+                    WARN("Cuda failure %d '%s'", expErr, errStr);
+                    CUCHECKIGNORE(cuMemRelease(handle));
+                    ret = ncclUnhandledCudaError;
+                    goto fail;
+                  }
+                  ncclResult_t queryRes = ncclProxyClientQueryFdBlocking(comm, proxyConn, expFd, &ipcInfo->impFd);
+                  (void)ncclIpcFdClose(expFd);
+                  if (queryRes != ncclSuccess) {
+                    CUCHECKIGNORE(cuMemRelease(handle));
+                    ret = queryRes;
+                    goto fail;
+                  }
                 } else {
                   // Allow this to silently fail for cases where the user buff cannot be registered
                   if (CUPFN(cuMemExportToShareableHandle(&ipcInfo->ipcDesc.cuDesc.handle, handle, ncclCuMemHandleType,
@@ -1374,11 +1390,13 @@ static ncclResult_t p2pProxyRegister(struct ncclProxyConnection* connection, str
   int numSegments = reqSize / sizeof(struct p2pIpcExpInfo);
   bool* mapped = nullptr;
   bool* imported = nullptr;
+  bool* fdClosed = nullptr;  // VRAMShare: the received fds closed so far (the rest are closed on failure)
   CUmemGenericAllocationHandle* segmentHandles = nullptr;
   size_t totalSize = 0;
   NCCLCHECKGOTO(ncclCalloc(&segmentHandles, numSegments), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&mapped, numSegments), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&imported, numSegments), ret, fail);
+  NCCLCHECKGOTO(ncclCalloc(&fdClosed, numSegments), ret, fail);
   for (int segment = 0; segment < numSegments; segment++) {
     totalSize += ipcExpInfo[segment].size;
   }
@@ -1409,6 +1427,7 @@ static ncclResult_t p2pProxyRegister(struct ncclProxyConnection* connection, str
           CUCHECKGOTO(cuMemImportFromShareableHandle(&segmentHandles[segment],
                                                      (void*)(uintptr_t)ipcExpInfo[segment].impFd, ncclCuMemHandleType),
                       ret, fail);
+          fdClosed[segment] = true;
           SYSCHECKGOTO(ncclIpcFdClose(ipcExpInfo[segment].impFd), "close", ret, fail);
         } else {
           CUCHECKGOTO(cuMemImportFromShareableHandle(&segmentHandles[segment],
@@ -1453,9 +1472,18 @@ exit:
   *done = 1;
   free(mapped);
   free(imported);
+  free(fdClosed);
   free(segmentHandles);
   return ret;
 fail:
+  // VRAMShare: the fds the requesting rank sent for segments not imported yet (a failed cuMemAddressReserve, e.g.
+  // "invalid argument" for a buffer this card cannot map, or a failed import) were never closed, once per call, since the
+  // registration is tried again at every call (gpu-lab queue 134)
+  if (!ipcExpInfo->legacyIpcCap && !connection->sameProcess && ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+      fdClosed != nullptr) {
+    for (int segment = 0; segment < numSegments; segment++)
+      if (!fdClosed[segment] && ipcExpInfo[segment].impFd >= 0) (void)ncclIpcFdClose(ipcExpInfo[segment].impFd);
+  }
   if (!ipcExpInfo->legacyIpcCap) {
     size_t offset = 0;
     for (int segment = 0; segment < numSegments; segment++) {
