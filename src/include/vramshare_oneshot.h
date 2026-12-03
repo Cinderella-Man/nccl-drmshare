@@ -63,8 +63,9 @@ cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, 
 
 // NCCL runs one communicator's kernels in order even across user streams. The fork's own kernels launch on the caller's
 // stream right away, so they keep that order themselves: OrderBegin before such a launch (a launch on another stream
-// than the previous one first waits for it), OrderEnd after it (records the event; inside a graph capture as an
-// external event node, so every replay records it and the next live launch waits for the replay).
+// than the previous one first waits for it), OrderEnd after it (records the event). Inside a graph capture both become
+// external event nodes, so every replay waits for the last launch before it and records the event itself; once a call
+// was captured, every live launch waits.
 ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int* capturing);
 ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int capturing);
 

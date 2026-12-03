@@ -888,6 +888,7 @@ struct ncclComm {
   cudaEvent_t vramshareOrderEvent;
   cudaStream_t vramshareOrderStream;
   int vramshareOrderLast;  // 0 nothing launched yet, 1 a live launch on vramshareOrderStream, 2 one captured in a graph
+  int vramshareOrderGraphs;  // a call was captured: graphs may replay at any time, so every live launch waits
   // VRAMShare fork: the tuning results of recent calls (ncclGetAlgoInfo in enqueue.cc), keyed by every input the
   // tuning reads, so a call like the previous one skips the cost model (NCCL_VRAMSHARE_TUNING_CACHE).
   struct vramshareTuneEntry {

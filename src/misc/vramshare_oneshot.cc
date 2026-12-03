@@ -283,13 +283,20 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
 // The order of the fork's own kernels across user streams (vramshare_oneshot.h). Found 2026-12-03 with streamtest on
 // two RTX 3090s: release .3's two-rank one-shot, called on two streams that do not wait on each other, ran two calls at
 // once on one card (they share its staging and call counters): 35,676 wrong elements in 3,000 calls, or a hang.
+// A captured call waits through an external event node, so each replay waits for the launch recorded last when it
+// runs (a live one or another replay's), on whatever stream the graph is launched. Once a call was captured, every
+// live launch waits too: replays are invisible here and may have run on any stream since.
 ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int* capturing) {
   cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
   CUDACHECK(cudaStreamIsCapturing(s, &cs));
   *capturing = cs != cudaStreamCaptureStatusNone;
-  if (comm->vramshareOrderEvent == nullptr || *capturing) return ncclSuccess;  // a capture never waits on live work
-  if (comm->vramshareOrderLast == 2 || (comm->vramshareOrderLast == 1 && comm->vramshareOrderStream != s))
+  if (comm->vramshareOrderEvent == nullptr) return ncclSuccess;
+  if (*capturing) {
+    CUDACHECK(cudaStreamWaitEvent(s, comm->vramshareOrderEvent, cudaEventWaitExternal));
+  } else if (comm->vramshareOrderGraphs || comm->vramshareOrderLast == 2 ||
+             (comm->vramshareOrderLast == 1 && comm->vramshareOrderStream != s)) {
     CUDACHECK(cudaStreamWaitEvent(s, comm->vramshareOrderEvent, 0));
+  }
   return ncclSuccess;
 }
 
@@ -298,6 +305,7 @@ ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int ca
   if (capturing) {
     CUDACHECK(cudaEventRecordWithFlags(comm->vramshareOrderEvent, s, cudaEventRecordExternal));
     comm->vramshareOrderLast = 2;
+    comm->vramshareOrderGraphs = 1;
   } else {
     CUDACHECK(cudaEventRecord(comm->vramshareOrderEvent, s));
     comm->vramshareOrderLast = 1;
@@ -310,6 +318,7 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
   comm->vramshareOneShot = nullptr;
   comm->vramshareOneShotN = nullptr;
   comm->vramshareOrderLast = 0;
+  comm->vramshareOrderGraphs = 0;
   comm->vramshareOrderStream = nullptr;
   comm->vramshareOrderEvent = nullptr;
   if (comm->nRanks >= 2)  // made here, at setup, never during a capture
