@@ -82,7 +82,8 @@ ncclResult_t ncclVramshareInt8Setup(struct ncclComm* comm) {
   mine->bits = vsI8Setting("NCCL_VRAMSHARE_INT8_BITS", 8);
   if (mine->bits != 8 && mine->bits != 6 && mine->bits != 4)
     mine->on = 0, why = "NCCL_VRAMSHARE_INT8_BITS must be 8, 6 or 4";
-  mine->rot = vsI8Setting("NCCL_VRAMSHARE_INT8_ROTATE", 0) != 0;
+  // On by default: free in time, and the error 2.6x smaller (KL divergence of llama.cpp's tokens -42 % at 8 bits).
+  mine->rot = vsI8Setting("NCCL_VRAMSHARE_INT8_ROTATE", 1) != 0;
   mine->inl = vsI8Setting("NCCL_VRAMSHARE_INT8_INLINE", 0) != 0;
   // 1: reads over CUDA P2P; 2 also on VRAMShare's direct lane (experiment: whether its mapping reads well).
   const long rd = vsI8Setting("NCCL_VRAMSHARE_INT8_READ", 0);

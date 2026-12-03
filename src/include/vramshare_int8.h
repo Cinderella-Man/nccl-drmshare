@@ -34,7 +34,7 @@ struct ncclVramshareInt8 {
   int samePid[VSI8_MAXRANKS];
   size_t minBytes;             // Sum all-reduces of f32 / bf16 / f16 from minBytes (and count <= cap) take this path
   int bits;                    // NCCL_VRAMSHARE_INT8_BITS: 8 (default), 6 or 4
-  int rot;                     // NCCL_VRAMSHARE_INT8_ROTATE: 1 rotates each 32-value block before coding (0 default)
+  int rot;                     // NCCL_VRAMSHARE_INT8_ROTATE: 1 (default) rotates each 32-value block before coding
   int nBlocks;
 };
 
