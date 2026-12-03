@@ -252,7 +252,8 @@ ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, 
   const size_t bytes = info->count * ncclTypeSize(info->datatype);
   // Every rank decides alike: count, type and operation are the same on every rank.
   if (bytes < s->minBytes || (info->count + 1023) / 1024 * 1024 > s->args.cap) return ncclSuccess;
-  if (((uintptr_t)info->sendbuff | (uintptr_t)info->recvbuff) & 15) return ncclSuccess;
+  // (No test of the buffers' alignment here: it is each rank's own, and ranks that decided differently would hang; the
+  // kernel handles any element-aligned buffer.)
   struct vsInt8Args a = s->args;
   const long long nu = (long long)((info->count + 1023) / 1024);  // the last unit may be partial
   for (int r = 0; r <= a.n; r++) a.ownb[r] = nu * r / a.n;

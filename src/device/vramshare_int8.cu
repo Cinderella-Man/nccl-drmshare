@@ -227,9 +227,11 @@ template <typename T> __device__ __forceinline__ T vsFromF(float x);
 template <> __device__ __forceinline__ float vsFromF<float>(float x) { return x; }
 template <> __device__ __forceinline__ __nv_bfloat16 vsFromF<__nv_bfloat16>(float x) { return __float2bfloat16_rn(x); }
 template <> __device__ __forceinline__ __half vsFromF<__half>(float x) { return __float2half_rn(x); }
+// The vector path needs 16-byte aligned addresses; the caller's buffers may be aligned to their element only (the
+// decision to take this kernel depends on the count alone, the same on every rank), so others go element by element.
 template <typename T>
 __device__ __forceinline__ void vsLoad16g(const T* p, long long i, long long count, float v[16]) {
-  if (i + 16 <= count) {
+  if (i + 16 <= count && (reinterpret_cast<uintptr_t>(p + i) & 15) == 0) {
     vsLoad16<T>(p + i, v);
     return;
   }
@@ -238,7 +240,7 @@ __device__ __forceinline__ void vsLoad16g(const T* p, long long i, long long cou
 }
 template <typename T>
 __device__ __forceinline__ void vsStore16g(T* p, long long i, long long count, const float v[16]) {
-  if (i + 16 <= count) {
+  if (i + 16 <= count && (reinterpret_cast<uintptr_t>(p + i) & 15) == 0) {
     vsStore16<T>(p + i, v);
     return;
   }
