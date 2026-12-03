@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <string>
+#include "vramshare_oneshot_args.h"
 
 struct ncclComm;
 struct ncclInfo;
@@ -28,9 +29,13 @@ struct ncclVramshareOneShot {
   int samePid;        // the other rank is in this process (its buffer mapped through the allocation handle)
   int kind;           // 1: CUDA P2P (NCCL's shareable buffers), 2: VRAMShare's direct lane (vk)
   struct ncclVramshareOneShotVk* vk;  // kind 2: both mappings, freed by ncclVramshareOneShotVkFree
+  // The LL128 one-shot (v4, comm->vramshareOneShotN): nRanks >= 2, every rank's buffer in nargs.buf; 0 in the two-rank one
+  int nRanks;
+  unsigned samePidMask;  // bit q: rank q's buffer was mapped in this process through its allocation handle
+  struct VsOneShotNArgs nargs;
 };
 
-// At the end of communicator setup, on every rank of a two-rank communicator (it exchanges with the other rank).
+// At the end of communicator setup, on every rank (a collective step: it exchanges with the other ranks).
 ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm);
 // From commFree: waits for this card's work, unmaps the other rank's buffer and frees this rank's.
 ncclResult_t ncclVramshareOneShotFree(struct ncclComm* comm);
@@ -52,5 +57,9 @@ void ncclVramshareOneShotVkFree(struct ncclVramshareOneShotVk* vk);
 
 cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, int ty, int shape, char* mine,
                                        char* peer, size_t region, int nBlocks, int nThreads, cudaStream_t stream);
+
+// Three or more ranks: the LL128 one-shot (device/vramshare_oneshot.cu); count's bytes a multiple of 8.
+cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, const struct VsOneShotNArgs* args,
+                                        int nBlocks, int nThreads, cudaStream_t stream);
 
 #endif

@@ -28,6 +28,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#include "vramshare_oneshot_args.h"
 
 namespace {
 
@@ -148,4 +149,134 @@ cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, 
   char* outC = static_cast<char*>(out);
   void* args[] = {(void*)&inC, (void*)&outC, (void*)&count, (void*)&mine, (void*)&peer, (void*)&region};
   return cudaLaunchKernel(fn, dim3(nBlocks), dim3(nThreads), args, 0, stream);
+}
+
+/*************************************************************************
+ * The one-shot all-reduce for three or more ranks over CUDA P2P (v4): every rank writes its input into a slot of every
+ * other rank's staging and adds the inputs locally, in rank order (f32 accumulate, one rounding), so every rank gets
+ * the same bits. Without a fence: the data travels in NCCL's LL128 form, 128-byte lines of 120 data bytes and an
+ * 8-byte flag (the call's number), written by 8 lanes of a warp in one store instruction and read back the same way,
+ * re-read until the flag matches, which relies on a 128-byte line arriving whole (the rule LL128 itself relies on, so
+ * it runs only where the fork allows LL128 over PCIe). On three RTX 3090s (one behind the chipset) a standalone test
+ * took 4-48 KiB all-reduces 18-39 % below NCCL's ring (20 KiB: 12.2 against 15.2 us); the same shape with a fence and
+ * a flag word only tied NCCL (runs.md L3).
+ *
+ * Layout of each rank's buffer: bytes 512-1023 this rank's per-block call counters (64-bit, so a line's flag never
+ * repeats), from 4096 one region per block, parity and source rank: 4096 + ((b * 2 + p) * nRanks + s) * region. Block b
+ * of every rank takes the same lines (the split depends only on the count), writes them into slot `rank` of block b's
+ * region in every other rank's buffer, and reads slot s of its own. A region is written again only two calls of that
+ * block later, after its readers have sent the call in between, i.e. after their kernel of the earlier call ended.
+ *************************************************************************/
+namespace {
+
+__device__ __forceinline__ void vsSt128(void* a, uint64_t x, uint64_t y) {
+  asm volatile("st.volatile.global.v2.u64 [%0], {%1,%2};" :: "l"(a), "l"(x), "l"(y) : "memory");
+}
+__device__ __forceinline__ void vsLd128(const void* a, uint64_t& x, uint64_t& y) {
+  asm volatile("ld.volatile.global.v2.u64 {%0,%1}, [%2];" : "=l"(x), "=l"(y) : "l"(a) : "memory");
+}
+// 8-byte words of the caller's buffers; AL: both 8-byte aligned, else four 2-byte pieces (every type is 2-byte aligned)
+template <bool AL> __device__ __forceinline__ uint64_t vsLdw(const char* p, size_t i) {
+  if (AL) return reinterpret_cast<const uint64_t*>(p)[i];
+  const uint16_t* h = reinterpret_cast<const uint16_t*>(p) + 4 * i;
+  return (uint64_t)h[0] | ((uint64_t)h[1] << 16) | ((uint64_t)h[2] << 32) | ((uint64_t)h[3] << 48);
+}
+template <bool AL> __device__ __forceinline__ void vsStw(char* p, size_t i, uint64_t v) {
+  if (AL) { reinterpret_cast<uint64_t*>(p)[i] = v; return; }
+  uint16_t* h = reinterpret_cast<uint16_t*>(p) + 4 * i;
+  h[0] = (uint16_t)v; h[1] = (uint16_t)(v >> 16); h[2] = (uint16_t)(v >> 32); h[3] = (uint16_t)(v >> 48);
+}
+// The sum of n words in rank order: f32 (two per word), bf16 or f16 (four per word, added in f32, rounded once)
+template <int TY> __device__ __forceinline__ uint64_t vsSumWords(const uint64_t* w, int n) {
+  if (TY == 0) {
+    float a = __uint_as_float((uint32_t)w[0]), b = __uint_as_float((uint32_t)(w[0] >> 32));
+    for (int k = 1; k < n; k++) { a += __uint_as_float((uint32_t)w[k]); b += __uint_as_float((uint32_t)(w[k] >> 32)); }
+    return (uint64_t)__float_as_uint(a) | ((uint64_t)__float_as_uint(b) << 32);
+  }
+  float f[4];
+  for (int j = 0; j < 4; j++) {
+    unsigned short u = (unsigned short)(w[0] >> (16 * j));
+    f[j] = TY == 1 ? __bfloat162float(__ushort_as_bfloat16(u)) : __half2float(__ushort_as_half(u));
+  }
+  for (int k = 1; k < n; k++)
+    for (int j = 0; j < 4; j++) {
+      unsigned short u = (unsigned short)(w[k] >> (16 * j));
+      f[j] += TY == 1 ? __bfloat162float(__ushort_as_bfloat16(u)) : __half2float(__ushort_as_half(u));
+    }
+  uint64_t r = 0;
+  for (int j = 0; j < 4; j++) {
+    unsigned short u = TY == 1 ? __bfloat16_as_ushort(__float2bfloat16_rn(f[j])) : __half_as_ushort(__float2half_rn(f[j]));
+    r |= (uint64_t)u << (16 * j);
+  }
+  return r;
+}
+
+template <int TY, bool AL>
+__global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out, size_t nw, VsOneShotNArgs a) {
+  const int b = blockIdx.x, nb = gridDim.x, t = threadIdx.x, nt = blockDim.x;
+  const int lane = t & 31, w = t >> 5, nwarp = nt >> 5, j = lane & 7, sub = lane >> 3;
+  const int rank = a.rank, nr = a.nRanks;
+  char* mine = a.buf[rank];
+  unsigned long long* cnt = reinterpret_cast<unsigned long long*>(mine + 512);
+  __shared__ unsigned long long sEpoch;
+  if (t == 0) sEpoch = cnt[b] + 1;
+  __syncthreads();
+  const uint64_t e = sEpoch;
+  const size_t nl = (nw + 14) / 15, per = (nl + nb - 1) / nb;
+  const size_t L0 = min(nl, (size_t)b * per), L1 = min(nl, L0 + per);
+  const size_t k0 = j < 7 ? 2 * j : 14;  // lane j of a line carries data words 2j, 2j+1, or word 14 and the flag
+  const size_t base = 4096 + (size_t)(b * 2 + (int)(e & 1)) * nr * a.region;
+  // Send: this block's lines, 4 per warp and step, into slot `rank` of every other rank's region
+  for (size_t L = L0 + (size_t)w * 4 + sub; L - sub < L1; L += (size_t)nwarp * 4) {
+    if (L >= L1) continue;
+    const size_t i0 = L * 15 + k0;
+    const uint64_t x = i0 < nw ? vsLdw<AL>(in, i0) : 0;
+    const uint64_t y = j < 7 ? (i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0) : e;
+    const size_t off = base + (size_t)rank * a.region + (L - L0) * 128 + j * 16;
+    for (int q = 0; q < nr; q++)
+      if (q != rank) vsSt128(a.buf[q] + off, x, y);
+  }
+  // Receive and add, in rank order
+  for (size_t L = L0 + (size_t)w * 4 + sub; L - sub < L1; L += (size_t)nwarp * 4) {
+    const bool ok = L < L1;
+    const size_t i0 = L * 15 + k0;
+    uint64_t wa[VS_ONESHOT_MAXRANKS], wc[VS_ONESHOT_MAXRANKS];
+    for (int q = 0; q < nr; q++) {
+      if (q == rank) {
+        wa[q] = ok && i0 < nw ? vsLdw<AL>(in, i0) : 0;
+        wc[q] = ok && j < 7 && i0 + 1 < nw ? vsLdw<AL>(in, i0 + 1) : 0;
+      } else {
+        const char* src = mine + base + (size_t)q * a.region + (L - L0) * 128 + j * 16;
+        uint64_t x = 0, y = e;
+        if (ok) vsLd128(src, x, y);
+        while (__any_sync(0xffffffffu, j == 7 && y != e)) {
+          if (ok) vsLd128(src, x, y);
+        }
+        wa[q] = x;
+        wc[q] = y;
+      }
+    }
+    if (ok) {
+      if (i0 < nw) vsStw<AL>(out, i0, vsSumWords<TY>(wa, nr));
+      if (j < 7 && i0 + 1 < nw) vsStw<AL>(out, i0 + 1, vsSumWords<TY>(wc, nr));
+    }
+  }
+  __syncthreads();
+  if (t == 0) cnt[b] = e;
+}
+
+}  // namespace
+
+cudaError_t ncclVramshareOneShotNLaunch(void* out, const void* in, size_t count, int ty, const VsOneShotNArgs* args,
+                                        int nBlocks, int nThreads, cudaStream_t stream) {
+  const int al = ((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 7) == 0;
+  static const void* const fns[2][3] = {
+    {(const void*)&vsOneShotLL128N<0, false>, (const void*)&vsOneShotLL128N<1, false>, (const void*)&vsOneShotLL128N<2, false>},
+    {(const void*)&vsOneShotLL128N<0, true>, (const void*)&vsOneShotLL128N<1, true>, (const void*)&vsOneShotLL128N<2, true>}};
+  const char* inC = static_cast<const char*>(in);
+  char* outC = static_cast<char*>(out);
+  size_t nw = count * (ty == 0 ? 4 : 2) / 8;  // the caller passes only counts whose bytes are a multiple of 8
+  VsOneShotNArgs a = *args;
+  void* kargs[] = {(void*)&inC, (void*)&outC, (void*)&nw, (void*)&a};
+  return cudaLaunchKernel(fns[al][ty], dim3(nBlocks), dim3(nThreads), kargs, 0, stream);
 }
