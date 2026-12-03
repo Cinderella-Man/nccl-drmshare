@@ -94,7 +94,6 @@ __global__ void __launch_bounds__(512) vsOneShot(const char* in, char* out, size
   unsigned* myCount = reinterpret_cast<unsigned*>(mine + 256);
   volatile unsigned* peerFlags = reinterpret_cast<volatile unsigned*>(peer);
   __shared__ unsigned sEpoch;
-  __shared__ volatile unsigned sReadBack;
   if (tid == 0) sEpoch = myCount[b] + 1;
   __syncthreads();
   const unsigned epoch = sEpoch;
@@ -116,14 +115,6 @@ __global__ void __launch_bounds__(512) vsOneShot(const char* in, char* out, size
   __syncthreads();
   if (tid == 0) {
     __threadfence_system();
-    if (SHAPE == 0) {
-      // Push: read 4 bytes back from the other card before its flag. A PCIe read does not pass earlier writes, so once
-      // it returns this block's stores have landed there; fences alone let them arrive after the flag on a link
-      // through an AMD chipset (the release .3 soak, 2026-12-03: one call in thousands on GPUs 0 + 1 of three RTX
-      // 3090s, rank 0 adding stale staging), as VRAMShare's transport found on 2026-11-27 (its ORDER=readback).
-      sReadBack = *reinterpret_cast<const volatile unsigned*>(peer + off);  // the store waits for the read's data
-      __threadfence_system();
-    }
     peerFlags[b] = epoch;
     while ((int)(myFlags[b] - epoch) < 0) {
     }
