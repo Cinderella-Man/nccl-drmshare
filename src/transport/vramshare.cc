@@ -1005,6 +1005,86 @@ bool vramshareOnRootPort(const char* busId) {
   return devices == 2;
 }
 
+// ------------------------------------------------------------ two cards on two older Intel CPU sockets
+// Cards under two Intel I/O hubs, one per CPU socket, of the X58/5520 IOH and the Sandy Bridge-EP to Broadwell-EP/EX
+// generations (dual-socket X79 / X99 / C602 / C612 boards, Xeon E5 / E7 v1-v4): these hubs pass peer traffic between
+// each other very slowly, and NVIDIA's driver refuses CUDA P2P between them for that reason (IOH_TOPOLOGY_NOT_SUPPORTED,
+// "TNS" in nvidia-smi topo -p2p; its _kp2pCapsGetStatusOverPcie, the same root ports and test as here). VRAMShare
+// across two X99 sockets: writes 0.30 GB/s, reads 0.95 GB/s, against 11.4 GB/s through host memory (two Tesla P40s,
+// VRAMShare issue 2, 2026-12-03); CUDA P2P forced across four Broadwell-EX sockets: 0.24 / 1.3 GB/s. Such a pair goes
+// through host memory like a refused one; NCCL_VRAMSHARE_CROSS_SOCKET=1 takes it anyway (for measuring).
+struct VramshareRootPort {
+  bool known = false;
+  int domain = 0, bus = 0;
+  unsigned vendor = 0, device = 0;
+  char at[16] = "";
+};
+// The card's root port: the first PCI device below the root bus in its sysfs path (pci0000:80/0000:80:02.0/...).
+// NCCL_VRAMSHARE_TEST_SYSFS=<dir> reads <dir>/<bus id> instead of /sys/bus/pci/devices/<bus id> here (and only here):
+// a made-up two-socket layout around a machine's real cards, for testing the refusal without such a machine.
+VramshareRootPort vramshareRootPort(const char* busId) {
+  VramshareRootPort r;
+  const char* ts = vramshareEnv("NCCL_VRAMSHARE_TEST_SYSFS");
+  const std::string devs = ts && ts[0] ? std::string(ts) + "/" : std::string("/sys/bus/pci/devices/");
+  char bus[32] = "";
+  snprintf(bus, sizeof bus, "%s", busId);
+  for (char* c = bus; *c; c++) *c = (char)tolower((unsigned char)*c);
+  char real[PATH_MAX];
+  if (realpath((devs + bus).c_str(), real) == nullptr) return r;
+  std::string path(real);
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t next = path.find('/', pos + 1);
+    if (next == std::string::npos) next = path.size();
+    std::string comp = path.substr(pos + 1, next - pos - 1);
+    pos = next;
+    unsigned d, b, dev, fn;
+    char x;
+    if (comp.size() != 12 || sscanf(comp.c_str(), "%x:%x:%x.%x%c", &d, &b, &dev, &fn, &x) != 4) continue;
+    if (comp == bus) return r;  // the card itself sits on the root bus: no root port of its own
+    auto hex = [&](const char* name, unsigned* v) {
+      FILE* f = fopen((devs + comp + "/" + name).c_str(), "r");
+      bool ok = f && fscanf(f, "%x", v) == 1;
+      if (f) fclose(f);
+      return ok;
+    };
+    if (!hex("vendor", &r.vendor) || !hex("device", &r.device)) return r;
+    r.domain = (int)d;
+    r.bus = (int)b;
+    snprintf(r.at, sizeof r.at, "%s", comp.c_str());
+    r.known = true;
+    return r;
+  }
+  return r;
+}
+bool vramshareIntelIohPort(const VramshareRootPort& r) {
+  if (!r.known || r.vendor != 0x8086) return false;
+  unsigned d = r.device;
+  return (d >= 0x3408 && d <= 0x3411) || d == 0x3420 || d == 0x3421 || (d >= 0x3c02 && d <= 0x3c0b) ||
+         (d >= 0x0e02 && d <= 0x0e0b) || (d >= 0x2f01 && d <= 0x2f0b) || (d >= 0x6f01 && d <= 0x6f0b);
+}
+bool vramshareCrossSocketAllowed() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_CROSS_SOCKET");
+    v = e && atoi(e) == 1;
+  }
+  return v == 1;
+}
+// Two cards under such root ports on different root buses (two sockets): true with the reason in *why, unless
+// NCCL_VRAMSHARE_CROSS_SOCKET=1. Both ends of a pair read the same sysfs, so they decide the same.
+bool vramshareAcrossIntelIoh(const char* busA, const char* busB, std::string* why) {
+  if (vramshareCrossSocketAllowed()) return false;
+  VramshareRootPort ra = vramshareRootPort(busA), rb = vramshareRootPort(busB);
+  if (!vramshareIntelIohPort(ra) || !vramshareIntelIohPort(rb) || (ra.domain == rb.domain && ra.bus == rb.bus)) return false;
+  char buf[256];
+  snprintf(buf, sizeof buf, "the cards sit on two Intel CPU sockets (root ports %s [8086:%04x] and %s [8086:%04x]), "
+           "which pass peer traffic slower than host memory does (CUDA P2P is refused there too); "
+           "NCCL_VRAMSHARE_CROSS_SOCKET=1 takes the pair anyway", ra.at, ra.device, rb.at, rb.device);
+  *why = buf;
+  return true;
+}
+
 // Like runOnce, on two cards at once: both command buffers submitted, then both waited for. *sec: from the first
 // submission until both fences.
 template <typename FA, typename FB>
@@ -1123,6 +1203,12 @@ VramsharePair vramsharePair(int devA, int devB) {
   if (ga == nullptr || gb == nullptr) {
     VRAMSHARE_FALLBACK("VRAMShare: CUDA devices %d (%s) and %d (%s): no Vulkan device for one of them; this pair goes through host "
          "memory", a, busA, b, busB);
+    return p;
+  }
+  std::string ioh;
+  if (vramshareAcrossIntelIoh(busA, busB, &ioh)) {
+    VRAMSHARE_FALLBACK("VRAMShare: CUDA devices %d (%s) and %d (%s): %s. This pair goes through host memory instead", a, busA,
+         b, busB, ioh.c_str());
     return p;
   }
   const char* ck = vramshareEnv("NCCL_VRAMSHARE_CHECK");
@@ -1884,9 +1970,18 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
   for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, VRAMSHARE_TAG, &token, sizeof token));
   for (int q : peers) NCCLCHECK(bootstrapRecv(bs, q, VRAMSHARE_TAG, &got, sizeof got));
   char buf[160];
+  char meBus[32] = "?";
+  int64ToBusId(pi[me].busId, meBus);
   for (int q : peers) {
     if (g == nullptr) {
       why[q] = "no Vulkan device for this GPU";
+      continue;
+    }
+    char peerBus[32] = "?";
+    int64ToBusId(pi[q].busId, peerBus);
+    std::string ioh;
+    if (vramshareAcrossIntelIoh(meBus, peerBus, &ioh)) {  // nothing shared: the other end refuses the pair too
+      why[q] = ioh;
       continue;
     }
     VkResult vr = allocExportable(g, VRAMSHARE_PROBE_BYTES, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, region[q]);
