@@ -33,6 +33,8 @@ struct ncclVramshareOneShot {
   int nRanks;
   unsigned samePidMask;  // bit q: rank q's buffer was mapped in this process through its allocation handle
   size_t twoMin;         // three or more ranks: calls from twoMin bytes take the two-step shape (0: never)
+  char* peers[VS_ONESHOT_MAXRANKS];  // CUDA P2P: rank q's buffer as mapped here (freed at destruction)
+  struct ncclVramshareOneShotVk* vks[VS_ONESHOT_MAXRANKS];  // VRAMShare's direct lane: the pair buffers with rank q
   struct VsOneShotNArgs nargs;
 };
 

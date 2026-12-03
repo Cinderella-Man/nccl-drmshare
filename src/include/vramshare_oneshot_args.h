@@ -8,9 +8,14 @@
 
 #define VS_ONESHOT_MAXRANKS 8
 
+// Where block b, parity p, step s of a call writes for rank q: dst[q] + ((b * 2 + p) * 2 + s) * stride, and where it
+// reads what rank q sent: src[q] + the same; a region holds `region` bytes. CUDA P2P: one buffer per rank, slots by
+// source inside it (stride = nRanks * region). VRAMShare's direct lane: one buffer per pair (stride = region).
 struct VsOneShotNArgs {
-  char* buf[VS_ONESHOT_MAXRANKS];  // every rank's buffer as mapped on this card (this rank's own at buf[rank])
-  size_t region;                   // bytes per block, parity and source rank
+  char* dst[VS_ONESHOT_MAXRANKS];   // on another card (mapped here): this rank's slot for rank q
+  char* src[VS_ONESHOT_MAXRANKS];   // on this card: rank q's slot
+  unsigned long long* cnt;          // on this card: per-block call counters
+  size_t region, stride;
   int rank, nRanks;
 };
 

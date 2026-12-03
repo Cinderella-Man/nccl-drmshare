@@ -26,6 +26,8 @@
  * other rank maps it, and sum all-reduces of f32, bf16 and f16 whose bytes are a multiple of 8, from
  * NCCL_VRAMSHARE_ONESHOTN_MIN to _MAX bytes (default 8 B to 128 KiB), take the LL128 one-shot (device file) before the
  * two-rank one-shot below; three or more ranks switch to its two-step shape from NCCL_VRAMSHARE_ONESHOTN_TWO_MIN (12 KiB).
+ * Over VRAMShare's direct lane too (every pair direct, AMD host, sm_86 by default): one buffer per pair, shared as a
+ * dma-buf through VRAMShare as the two-rank one-shot's kind 2 does.
  * Measured standalone on three RTX 3090s (Ryzen 9 5900X, X570, one card behind the chipset): 4-8 KiB 32-39 % faster
  * than NCCL's ring (one step), 16-48 KiB 31-38 % and 128 KiB 16 % (two steps); two cards 12-35 % at 4-128 KiB against
  * release .3. Three ranks by default; NCCL_VRAMSHARE_ONESHOTN=2 allows up to 8 (not measured), 0 turns it off.
@@ -87,6 +89,8 @@ struct vsOneShotNExchange {
   size_t size;
   uint64_t hostHash, pidHash;
   long on, minBytes, maxBytes, blocks, maxBlocks, nThreads, twoMin;
+  long kind;                        // 1 CUDA P2P, 2 VRAMShare's direct lane
+  int fdFor[VS_ONESHOT_MAXRANKS];   // kind 2: this rank's buffer for rank q as a dma-buf, its number in q's process
 };
 
 static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
@@ -100,7 +104,25 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   else if (n > (setting >= 2 ? VS_ONESHOT_MAXRANKS : 3))
     off = setting >= 2 ? "more than 8 ranks" : "more than three ranks (measured on three; NCCL_VRAMSHARE_ONESHOTN=2 allows up to 8)";
   else if (vsOneShotSetting("NCCL_P2P_USE_CUDA_MEMCPY", 0) != 0) off = "NCCL_P2P_USE_CUDA_MEMCPY is set";
-  else if (!ncclVramshareLl128Pcie(comm)) off = "LL128 over PCIe is not allowed here (the one-shot relies on the same rule)";
+  // Kind 1: CUDA P2P where the fork allows LL128 over PCIe. Kind 2: VRAMShare's direct lane on every pair (its mapping
+  // carries the same PCIe writes; lines arrive whole on AMD hosts with sm_86 cards, checked on three RTX 3090s on an X570 board).
+  for (int q = 0; q < VS_ONESHOT_MAXRANKS; q++) me->fdFor[q] = -1;
+  if (off == nullptr) {
+    if (ncclVramshareLl128Pcie(comm)) {
+      me->kind = 1;
+    } else if (ncclVramshareCommDirect(comm)) {
+      const char* dwhy = nullptr;
+      for (int q = 0; q < n && dwhy == nullptr; q++)
+        if (q != rank) ncclVramshareDirectPair(comm, q, &dwhy);
+      if (dwhy) off = dwhy;
+      else if (setting < 2 && (comm->cpuVendor != NCCL_TOPO_CPU_VENDOR_AMD || comm->minCompCap != 86 || comm->maxCompCap != 86))
+        off = "VRAMShare's direct lane: lines are known to arrive whole only on AMD hosts with sm_86 cards "
+              "(NCCL_VRAMSHARE_ONESHOTN=2 allows it)";
+      else me->kind = 2;
+    } else {
+      off = "LL128 over PCIe is not allowed here and the communicator is not on VRAMShare's direct lane";
+    }
+  }
   me->on = off == nullptr;
   me->minBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN_MIN", 8);
   // Measured on RTX 3090s: two ranks gain to 128 KiB (release .3's two-rank one-shot, which keeps the sizes above, was
@@ -131,7 +153,22 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
     if (bytes == (size_t)me->maxBytes) break;
   }
   const size_t region = (maxLines * 128 + 4095) / 4096 * 4096;
-  if (me->on) {
+  std::vector<struct ncclVramshareOneShotVk*> vks(n, nullptr);
+  std::vector<char*> mineq(n, nullptr);
+  std::string vkWhy;
+  if (me->on && me->kind == 2) {
+    me->size = 4096 + (size_t)me->maxBlocks * 2 * 2 * region;  // one buffer per pair: blocks x parity x step
+    for (int q = 0; q < n && me->on; q++) {
+      if (q == rank) continue;
+      void* m = nullptr;
+      ncclVramshareOneShotVkAlloc(comm, q, me->size, &vks[q], &m, &me->fdFor[q], &vkWhy);  // zeroed
+      mineq[q] = (char*)m;
+      if (vks[q] == nullptr) {
+        me->on = 0;
+        off = "allocating a buffer through VRAMShare failed";
+      }
+    }
+  } else if (me->on) {
     me->size = 4096 + (size_t)me->maxBlocks * 2 * 2 * n * region;  // blocks x parity x step x source
     // One reference per rank that may map it through the allocation handle (each releases its own)
     NCCLCHECK(ncclP2pAllocateShareableBuffer(me->size, n - 1, &me->desc, &me->ptr, (rank + 1) % n, comm->memManager,
@@ -143,15 +180,35 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   const char* why = off;
   for (int q = 0; q < n && why == nullptr; q++) {
     if (!ex[q].on) why = "off on another rank";
+    else if (ex[q].kind != me->kind) why = "the ranks see the pairs differently (CUDA P2P on one, VRAMShare on another)";
     else if (ex[q].minBytes != me->minBytes || ex[q].maxBytes != me->maxBytes || ex[q].blocks != me->blocks ||
              ex[q].maxBlocks != me->maxBlocks || ex[q].nThreads != me->nThreads || ex[q].size != me->size ||
              ex[q].twoMin != me->twoMin)
       why = "the ranks' NCCL_VRAMSHARE_ONESHOTN_* settings differ";
   }
+  std::vector<char*> theirs(n, nullptr);
+  if (why == nullptr && me->kind == 2) {  // map every other rank's buffer for this one, then all agree that all worked
+    std::vector<int> ok(n, 0);
+    ok[rank] = 1;
+    for (int q = 0; q < n; q++) {
+      if (q == rank) continue;
+      theirs[q] = (char*)ncclVramshareOneShotVkImport(comm, vks[q], ex[q].fdFor[rank], ex[q].size, &vkWhy);
+      if (theirs[q] == nullptr) ok[rank] = 0;
+    }
+    NCCLCHECK(bootstrapAllGather(comm->bootstrap, ok.data(), sizeof(int)));
+    for (int q = 0; q < n && why == nullptr; q++)
+      if (!ok[q]) why = q == rank ? "this rank could not map another rank's buffer" : "another rank could not map a buffer";
+  } else {
+    for (int q = 0; q < n; q++)  // dma-bufs handed to this rank and not used (numbers in this process)
+      if (q != rank && ex[q].kind == 2 && ex[q].fdFor[rank] >= 0) close(ex[q].fdFor[rank]);
+  }
   if (why) {
     if (rank == 0 && setting != 0 && vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT", 1) != 0)
-      INFO(NCCL_INIT, "VRAMShare fork: one-shot all-reduce for %d ranks not used: %s", n, why);
-    if (me->on && me->ptr) {
+      INFO(NCCL_INIT, "VRAMShare fork: one-shot all-reduce for %d ranks not used: %s%s%s", n, why,
+           vkWhy.empty() ? "" : ": ", vkWhy.c_str());
+    for (int q = 0; q < n; q++)
+      if (vks[q]) ncclVramshareOneShotVkFree(vks[q]);
+    if (me->on && me->kind == 1 && me->ptr) {
       if (ncclCuMemEnable())
         for (int r = 0; r < n - 1; r++) CUCHECK(cuMemRelease(me->desc.memHandle));
       NCCLCHECK(ncclCudaFree(me->ptr, comm->memManager));
@@ -164,7 +221,19 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   os->nargs.rank = rank;
   os->nargs.nRanks = n;
   os->nargs.region = region;
-  os->nargs.buf[rank] = (char*)me->ptr;
+  if (me->kind == 2) {
+    os->nargs.stride = region;
+    for (int q = 0; q < n; q++) {
+      if (q == rank) continue;
+      os->vks[q] = vks[q];
+      os->nargs.dst[q] = theirs[q] + 4096;
+      os->nargs.src[q] = mineq[q] + 4096;
+      if (os->nargs.cnt == nullptr) os->nargs.cnt = (unsigned long long*)(mineq[q] + 512);
+    }
+  }
+  if (me->kind == 1) {
+  os->nargs.stride = (size_t)n * region;
+  os->nargs.cnt = (unsigned long long*)((char*)me->ptr + 512);
   os->mine = (char*)me->ptr;
   for (int q = 0; q < n; q++) {
     if (q == rank) continue;
@@ -189,7 +258,10 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
     } else {
       NCCLCHECK(ncclP2pImportShareableBuffer(comm, q, pe->size, &pe->desc, &peerPtr, pe->ptr, ncclMemPersist));
     }
-    os->nargs.buf[q] = (char*)peerPtr;
+    os->peers[q] = (char*)peerPtr;
+    os->nargs.dst[q] = (char*)peerPtr + 4096 + (size_t)rank * region;
+    os->nargs.src[q] = os->mine + 4096 + (size_t)q * region;
+  }
   }
   os->region = region;
   os->minBytes = me->minBytes;
@@ -198,11 +270,12 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   os->blocks = (int)me->blocks;
   os->nThreads = (int)me->nThreads;
   os->twoMin = me->twoMin;
-  os->kind = 1;
+  os->kind = (int)me->kind;
   comm->vramshareOneShotN = os;
   if (rank == 0)
-    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: one-shot all-reduce for %d ranks over CUDA P2P from %zu to %zu bytes, "
-         "LL128 lines, %s (%s, %d threads, %zu KiB per block region; NCCL_VRAMSHARE_ONESHOTN=0: off)", n, os->minBytes,
+    INFO(NCCL_INIT | NCCL_TUNING, "VRAMShare fork: one-shot all-reduce for %d ranks over %s from %zu to %zu bytes, "
+         "LL128 lines, %s (%s, %d threads, %zu KiB per block region; NCCL_VRAMSHARE_ONESHOTN=0: off)", n,
+         os->kind == 2 ? "VRAMShare's direct mapping" : "CUDA P2P", os->minBytes,
          os->maxBytes, os->twoMin ? "two steps from NCCL_VRAMSHARE_ONESHOTN_TWO_MIN" : "one step",
          os->blocks ? "fixed blocks" : "blocks by size", os->nThreads, region / 1024);
   return ncclSuccess;
@@ -364,15 +437,18 @@ static ncclResult_t vsOneShotFreeOne(struct ncclComm* comm, struct ncclVramshare
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
   // The kernels run on the callers' streams, not NCCL's: wait for everything on this card before the buffers go.
   CUDACHECK(cudaDeviceSynchronize());
-  if (os->nRanks >= 2) {  // the LL128 one-shot (the two-rank one-shot leaves nRanks 0)
+  if (os->nRanks >= 2 && os->kind == 2) {  // the LL128 one-shot on VRAMShare's direct lane: one buffer per pair
+    for (int q = 0; q < os->nRanks; q++)
+      if (os->vks[q]) ncclVramshareOneShotVkFree(os->vks[q]);
+  } else if (os->nRanks >= 2) {  // the LL128 one-shot over CUDA P2P (the two-rank one-shot leaves nRanks 0)
     for (int q = 0; q < os->nRanks; q++) {
       if (q == os->nargs.rank) continue;
       const int samePid = (os->samePidMask >> q) & 1;
       if (ncclCuMemEnable()) {
-        if (samePid) NCCLCHECK(ncclCuMemFreeAddr(os->nargs.buf[q], comm->memManager));
-        else NCCLCHECK(ncclCudaFree(os->nargs.buf[q], comm->memManager));
+        if (samePid) NCCLCHECK(ncclCuMemFreeAddr(os->peers[q], comm->memManager));
+        else NCCLCHECK(ncclCudaFree(os->peers[q], comm->memManager));
       } else if (!samePid) {
-        CUDACHECK(cudaIpcCloseMemHandle(os->nargs.buf[q]));
+        CUDACHECK(cudaIpcCloseMemHandle(os->peers[q]));
       }
     }
     NCCLCHECK(ncclCudaFree(os->mine, comm->memManager));
